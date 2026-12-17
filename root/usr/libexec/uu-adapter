@@ -1,0 +1,348 @@
+#!/bin/sh
+# UU x86 adapter status / auto-patch official update helper with rollback.
+UU="/opt/uu-official"
+BACKUP_ROOT="$UU/backups"
+AUTOPATCH="/usr/sbin/uu-identity-autopatch"
+PAYLOAD="/usr/libexec/uu-identity-payload.bin"
+META="$UU/uu-identity.meta"
+CACHE="/tmp/uu_update_check.conf"
+UU_ROUTE_PID="/tmp/uu_route.pid"
+
+jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+get_u() { uci -q get "uuplugin.@uuplugin[0].$1" 2>/dev/null; }
+get_cur_version() {
+    local v=""
+    if [ -x "$UU/uuplugin.orig" ]; then
+        v="$("$UU/uuplugin.orig" --version 2>/dev/null | awk -F: '/version:/{gsub(/ /,"",$2); print $2; exit}')"
+    fi
+    [ -z "$v" ] && v="$(awk -F= '/^version=/{print $2; exit}' "$UU/uu.conf" 2>/dev/null)"
+    printf '%s' "$v"
+}
+ver_gt() {
+    awk -v a="${1#v}" -v b="${2#v}" 'BEGIN{n=split(a,x,".");m=split(b,y,".");k=(n>m?n:m);for(i=1;i<=k;i++){if((x[i]+0)>(y[i]+0))exit 0;if((x[i]+0)<(y[i]+0))exit 1}exit 1}'
+}
+fetch_latest() {
+    local resp url md5 bak latest
+    resp="$(curl -fsSL --max-time 15 -H 'Accept: text/plain' 'https://router.uu.163.com/api/plugin?type=openwrt-x86_64' 2>/dev/null)" || return 1
+    [ -n "$resp" ] || return 1
+    url="$(printf '%s' "$resp" | cut -d, -f1 | tr -d '\r\n ')"
+    md5="$(printf '%s' "$resp" | cut -d, -f2 | tr -d '\r\n ')"
+    bak="$(printf '%s' "$resp" | cut -d, -f3 | tr -d '\r\n ')"
+    latest="$(printf '%s' "$url" | sed -n 's#.*/v\([0-9][0-9.]*\)/uu\.tar\.gz.*#v\1#p')"
+    [ -n "$url" ] || return 1
+    [ -n "$latest" ] || return 1
+    FETCH_URL="$url"; FETCH_BAK="$bak"; FETCH_MD5="$md5"; FETCH_VERSION="$latest"
+    return 0
+}
+meta_get() {
+    [ -f "$META" ] || return 0
+    awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$META" 2>/dev/null
+}
+latest_backup() {
+    [ -d "$BACKUP_ROOT" ] || return 0
+    ls -1d "$BACKUP_ROOT"/* 2>/dev/null | sort | tail -1
+}
+backup_version() {
+    awk -F= '/^version=/{print $2; exit}' "$1/backup.info" 2>/dev/null
+}
+backup_created() {
+    awk -F= '/^created=/{print $2; exit}' "$1/backup.info" 2>/dev/null
+}
+verify_running() {
+    local want="$1" i=0 pid exe
+    while [ "$i" -lt 15 ]; do
+        for pid in $(pgrep -f '^/opt/uu-official/uuplugin' 2>/dev/null); do
+            exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
+            case "$exe" in
+                */"$want") return 0 ;;
+            esac
+        done
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+restore_from_dir() {
+    local bdir="$1"
+    if [ -f "$bdir/uuplugin.orig" ]; then
+        cp -a "$bdir/uuplugin.orig" "$UU/uuplugin.orig.restore.$$" && chmod 0755 "$UU/uuplugin.orig.restore.$$" && mv -f "$UU/uuplugin.orig.restore.$$" "$UU/uuplugin.orig"
+    fi
+    if [ -f "$bdir/uuplugin.identity" ]; then
+        cp -a "$bdir/uuplugin.identity" "$UU/uuplugin.identity.restore.$$" && chmod 0755 "$UU/uuplugin.identity.restore.$$" && mv -f "$UU/uuplugin.identity.restore.$$" "$UU/uuplugin.identity"
+    else
+        rm -f "$UU/uuplugin.identity"
+    fi
+    if [ -f "$bdir/uu-identity.meta" ]; then
+        cp -a "$bdir/uu-identity.meta" "$UU/uu-identity.meta.restore.$$" && mv -f "$UU/uu-identity.meta.restore.$$" "$UU/uu-identity.meta"
+    else
+        rm -f "$UU/uu-identity.meta"
+    fi
+    [ -f "$bdir/uu.conf" ] && cp -a "$bdir/uu.conf" "$UU/uu.conf"
+    [ -f "$bdir/xuplugin-guardian" ] && cp -a "$bdir/xuplugin-guardian" "$UU/xuplugin-guardian"
+    return 0
+}
+cmd_status() {
+    local profile model
+    profile="$(get_u profile)"; [ -z "$profile" ] && profile="h3c"
+    model="$(get_u model)"; [ -z "$model" ] && { [ "$profile" = "openwrt" ] && model="OpenWrt" || model="NX30Pro"; }
+
+    local cur sha pid exe expected expected_name runtime_sha patch_ok=0 patch_state="unknown" patch_msg=""
+    cur="$(get_cur_version)"
+    sha="$(sha256sum "$UU/uuplugin.orig" 2>/dev/null | awk '{print $1}')"
+    local meta_off meta_run model_cache
+    meta_off="$(meta_get OFFICIAL_SHA)"
+    meta_run="$(meta_get RUNTIME_SHA)"
+    model_cache="$(meta_get MODEL_CACHE)"
+    if [ "$profile" = "openwrt" ]; then
+        expected="$UU/uuplugin.orig"; expected_name="uuplugin.orig"
+    else
+        expected="$UU/uuplugin.identity"; expected_name="uuplugin.identity"
+    fi
+    local runtime_exists=0
+    [ -x "$expected" ] && runtime_exists=1
+    [ -f "$expected" ] && runtime_sha="$(sha256sum "$expected" 2>/dev/null | awk '{print $1}')"
+    pid="$(pgrep -f '^/opt/uu-official/uuplugin' 2>/dev/null | head -1)"
+    exe=""
+    [ -n "$pid" ] && exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
+    if [ "$profile" = "openwrt" ]; then
+        if [ "$runtime_exists" = "1" ]; then patch_ok=1; patch_state="stock"; patch_msg="OpenWrt 通用原版（未启用身份补丁）"; else patch_state="missing"; patch_msg="官方原版 uuplugin.orig 不存在"; fi
+    else
+        if [ -z "$sha" ]; then patch_state="missing"; patch_msg="官方原版 uuplugin.orig 不存在"
+        elif [ "$runtime_exists" != "1" ]; then patch_state="missing"; patch_msg="身份运行副本 uuplugin.identity 不存在，请重新生成身份补丁"
+        elif [ -z "$meta_off" ] && [ -z "$meta_run" ]; then
+            if [ -z "$pid" ]; then patch_state="stopped"; patch_msg="身份补丁已就绪但服务未运行"
+            elif [ "$(basename "$exe")" != "$expected_name" ]; then patch_state="not_running"; patch_msg="服务当前未运行在身份补丁副本上（运行于 $(basename "$exe")）"
+            else patch_ok=1; patch_state="legacy_ok"; patch_msg="身份补丁运行中（旧版兼容副本，无自动元数据；更新官方版本时会自动生成新补丁）"
+            fi
+        elif [ -z "$meta_off" ] || [ -z "$meta_run" ]; then patch_state="meta_missing"; patch_msg="缺少自动补丁元数据 uu-identity.meta，请重新生成身份补丁"
+        elif [ "$meta_off" != "$sha" ]; then patch_state="stale"; patch_msg="当前官方原版与身份补丁元数据不匹配，需要重新生成补丁"
+        elif [ -z "$runtime_sha" ] || [ "$runtime_sha" != "$meta_run" ]; then patch_state="mismatch"; patch_msg="身份运行副本哈希与补丁元数据不匹配，可能补丁已损坏"
+        elif [ -z "$pid" ]; then patch_state="stopped"; patch_msg="身份补丁已就绪但服务未运行"
+        elif [ "$(basename "$exe")" != "$expected_name" ]; then patch_state="not_running"; patch_msg="服务当前未运行在身份补丁副本上（运行于 $(basename "$exe")）"
+        else patch_ok=1; patch_state="ok"; patch_msg="身份补丁已自动生成并正在运行"
+        fi
+    fi
+    local bdir bavail=0 bver="" bcreated=""
+    bdir="$(latest_backup)"
+    if [ -n "$bdir" ] && [ -f "$bdir/uuplugin.orig" ]; then
+        bavail=1
+        bver="$(backup_version "$bdir")"
+        bcreated="$(backup_created "$bdir")"
+        [ -z "$bcreated" ] && bcreated="$(basename "$bdir")"
+    fi
+    local latest="" umd5="" uurl="" uavail=0 checked=""
+    if [ -f "$CACHE" ]; then
+        latest="$(awk -F= '/^latest=/{print $2; exit}' "$CACHE")"
+        umd5="$(awk -F= '/^md5=/{print $2; exit}' "$CACHE")"
+        uurl="$(awk -F= '/^url=/{sub(/^[^=]*=/,""); print; exit}' "$CACHE")"
+        checked="$(awk -F= '/^checked=/{print $2; exit}' "$CACHE")"
+        if [ -n "$latest" ] && [ -n "$cur" ] && ver_gt "$latest" "$cur"; then uavail=1; fi
+    fi
+    local oc_cfg oc_run=0 oc_env="none" oc_tun=0 oc_devs oc_dev_count=0 oc_rules=0 oc_log=""
+    oc_cfg="$(get_u openclash_rule)"; [ "$oc_cfg" = "1" ] || oc_cfg=0
+    oc_running && oc_run=1
+    oc_env="$(oc_env_kind)"
+    oc_clash_tun_ok && oc_tun=1
+    oc_devs="$(oc_devices)"
+    oc_dev_count="$(printf '%s\n' "$oc_devs" | grep -c . 2>/dev/null || true)"
+    [ -z "$oc_dev_count" ] && oc_dev_count=0
+    oc_rules="$(oc_rule_count)"
+    [ -z "$oc_rules" ] && oc_rules=0
+    [ -f /tmp/uu_route.log ] && oc_log="$(grep -E ' - (insert|remove) ' /tmp/uu_route.log 2>/dev/null | tail -1 | tr -d '\r\n')"
+    local oc_dev_json="" os="" oip
+    for oip in $oc_devs; do
+        oc_dev_json="$oc_dev_json$os\"$(jesc "$oip")\""
+        os=","
+    done
+    printf '{"ok":true,"running":%s,"pid":"%s","profile":"%s","model":"%s","current_version":"%s","official_sha":"%s","meta_official_sha":"%s","expected_runtime":"%s","runtime_exists":%s,"runtime_sha":"%s","expected_identity_sha":"%s","model_cache":"%s","running_exe":"%s","patch_ok":%s,"patch_state":"%s","patch_message":"%s","latest_version":"%s","update_available":%s,"update_md5":"%s","update_url":"%s","last_checked":"%s","backup_available":%s,"backup_dir":"%s","backup_version":"%s","backup_created":"%s","openclash_rule":%s,"openclash_running":%s,"openclash_env":"%s","openclash_clash_tun_ok":%s,"openclash_devices":[%s],"openclash_device_count":%s,"openclash_rule_count":%s,"openclash_log_tail":"%s"}\n' \
+        "$( [ -n "$pid" ] && echo true || echo false )" "$(jesc "$pid")" "$(jesc "$profile")" "$(jesc "$model")" "$(jesc "$cur")" "$(jesc "$sha")" "$(jesc "$meta_off")" "$(jesc "$expected")" "$runtime_exists" "$(jesc "$runtime_sha")" "$(jesc "$meta_run")" "$(jesc "$model_cache")" "$(jesc "$exe")" "$patch_ok" "$(jesc "$patch_state")" "$(jesc "$patch_msg")" "$(jesc "$latest")" "$uavail" "$(jesc "$umd5")" "$(jesc "$uurl")" "$(jesc "$checked")" "$bavail" "$(jesc "$bdir")" "$(jesc "$bver")" "$(jesc "$bcreated")" "$oc_cfg" "$oc_run" "$(jesc "$oc_env")" "$oc_tun" "$oc_dev_json" "$oc_dev_count" "$oc_rules" "$(jesc "$oc_log")"
+}
+cmd_check_update() {
+    local cur
+    cur="$(get_cur_version)"
+    if ! fetch_latest; then
+        printf '{"ok":false,"error":"fetch_failed","current_version":"%s","update_available":false}\n' "$(jesc "$cur")"
+        return 0
+    fi
+    local uavail=0
+    if [ -n "$cur" ] && ver_gt "$FETCH_VERSION" "$cur"; then uavail=1; fi
+    local ts; ts="$(date +%s)"
+    {
+        printf 'latest=%s\n' "$FETCH_VERSION"
+        printf 'md5=%s\n' "$FETCH_MD5"
+        printf 'url=%s\n' "$FETCH_URL"
+        printf 'checked=%s\n' "$ts"
+    } > "$CACHE"
+    printf '{"ok":true,"current_version":"%s","latest_version":"%s","update_available":%s,"md5":"%s","url":"%s","checked":"%s"}\n' \
+        "$(jesc "$cur")" "$(jesc "$FETCH_VERSION")" "$uavail" "$(jesc "$FETCH_MD5")" "$(jesc "$FETCH_URL")" "$ts"
+}
+create_backup() {
+    local ver="$1"
+    local ts bdir n=1 f
+    ts="$(date +%Y%m%d-%H%M%S)"
+    bdir="$BACKUP_ROOT/$ts"
+    while [ -e "$bdir" ]; do bdir="$BACKUP_ROOT/$ts-$n"; n=$((n + 1)); done
+    mkdir -p "$bdir" || return 1
+    for f in uuplugin.orig uuplugin.identity uu-identity.meta uu.conf xuplugin-guardian; do
+        [ -f "$UU/$f" ] && cp -a "$UU/$f" "$bdir/$f"
+    done
+    {
+        printf 'created=%s\n' "$ts"
+        printf 'version=%s\n' "$ver"
+        printf 'official_sha=%s\n' "$(sha256sum "$UU/uuplugin.orig" 2>/dev/null | awk '{print $1}')"
+        printf 'profile=%s\n' "$(get_u profile)"
+    } > "$bdir/backup.info"
+    BACKUP_DIR="$bdir"
+    return 0
+}
+cmd_apply_update() {
+    local cur profile
+    cur="$(get_cur_version)"
+    profile="$(get_u profile)"; [ -z "$profile" ] && profile="h3c"
+    if ! fetch_latest; then printf '{"ok":false,"error":"fetch_failed","message":"无法获取官方更新信息"}\n'; return 0; fi
+    if [ -n "$cur" ] && ! ver_gt "$FETCH_VERSION" "$cur"; then printf '{"ok":false,"error":"already_latest","message":"当前已是最新版本 %s"}\n' "$(jesc "$cur")"; return 0; fi
+    local tmp="/tmp/uu_update"
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    if ! curl -fsSL --max-time 90 "$FETCH_URL" -o "$tmp/uu.tar.gz" 2>/dev/null; then printf '{"ok":false,"error":"download_failed","message":"官方包下载失败"}\n'; return 0; fi
+    local got; got="$(md5sum "$tmp/uu.tar.gz" 2>/dev/null | awk '{print $1}')"
+    if [ "$got" != "$FETCH_MD5" ]; then printf '{"ok":false,"error":"md5_mismatch","message":"官方包 MD5 校验失败"}\n'; return 0; fi
+    if ! tar xzf "$tmp/uu.tar.gz" -C "$tmp" 2>/dev/null; then printf '{"ok":false,"error":"extract_failed","message":"官方包解压失败"}\n'; return 0; fi
+    [ -f "$tmp/uuplugin" ] || { printf '{"ok":false,"error":"no_binary","message":"官方包内缺少 uuplugin"}\n'; return 0; }
+    if [ "$(perl -e 'open my $f,"<:raw",$ARGV[0] or exit 1; read($f,my $b,4); print unpack("H*",$b);' "$tmp/uuplugin" 2>/dev/null)" != "7f454c46" ]; then
+        printf '{"ok":false,"error":"bad_binary","message":"官方包内的 uuplugin 不是有效 ELF 文件"}\n'; return 0
+    fi
+    local newsha; newsha="$(sha256sum "$tmp/uuplugin" | awk '{print $1}')"
+    local id_new="$tmp/uuplugin.identity.new" meta_new="$tmp/uu-identity.meta.new"
+    if [ "$profile" != "openwrt" ]; then
+        if [ ! -f "$AUTOPATCH" ] || [ ! -f "$PAYLOAD" ]; then
+            printf '{"ok":false,"error":"autopatch_missing","message":"缺少自动补丁组件，未替换当前运行版本"}\n'; return 0
+        fi
+        if ! perl "$AUTOPATCH" "$tmp/uuplugin" "$PAYLOAD" "$id_new" "$meta_new" >"$tmp/autopatch.log" 2>&1; then
+            local amsg; amsg="$(tail -1 "$tmp/autopatch.log" 2>/dev/null | tr -d '\r\n')"
+            printf '{"ok":false,"error":"patch_failed","message":"自动补丁生成失败：%s；未替换当前运行版本"}\n' "$(jesc "$amsg")"
+            return 0
+        fi
+        cp "$id_new" "$UU/.patchcheck.$$" && chmod 0755 "$UU/.patchcheck.$$" || { printf '{"ok":false,"error":"patch_check_failed","message":"无法写入补丁自检文件；未替换当前运行版本"}\n'; return 0; }
+        if ! "$UU/.patchcheck.$$" --version >"$tmp/check.out" 2>&1; then
+            rm -f "$UU/.patchcheck.$$"
+            printf '{"ok":false,"error":"patch_verify_failed","message":"自动生成的补丁副本无法通过 --version 自检；未替换当前运行版本"}\n'
+            return 0
+        fi
+        rm -f "$UU/.patchcheck.$$"
+        local mo mr ir
+        mo="$(awk -F= '$1=="OFFICIAL_SHA"{sub(/^[^=]*=/,"");print;exit}' "$meta_new" 2>/dev/null)"
+        mr="$(awk -F= '$1=="RUNTIME_SHA"{sub(/^[^=]*=/,"");print;exit}' "$meta_new" 2>/dev/null)"
+        ir="$(sha256sum "$id_new" | awk '{print $1}')"
+        if [ "$mo" != "$newsha" ] || [ "$mr" != "$ir" ]; then
+            printf '{"ok":false,"error":"patch_meta_failed","message":"自动补丁元数据校验失败；未替换当前运行版本"}\n'
+            return 0
+        fi
+    fi
+    if ! create_backup "$cur"; then
+        printf '{"ok":false,"error":"backup_failed","message":"创建更新前备份失败，未替换当前运行版本"}\n'
+        return 0
+    fi
+    local bdir="$BACKUP_DIR"
+    install_fail() {
+        restore_from_dir "$bdir"
+        /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
+        printf '{"ok":false,"error":"install_failed","message":"%s；已恢复更新前文件"}\n' "$(jesc "$1")"
+    }
+    cp "$tmp/uuplugin" "$UU/uuplugin.orig.new.$$" && chmod 0755 "$UU/uuplugin.orig.new.$$" && mv -f "$UU/uuplugin.orig.new.$$" "$UU/uuplugin.orig" || { install_fail "替换官方原版失败"; return 0; }
+    if [ "$profile" != "openwrt" ]; then
+        cp "$id_new" "$UU/uuplugin.identity.new.$$" && chmod 0755 "$UU/uuplugin.identity.new.$$" && mv -f "$UU/uuplugin.identity.new.$$" "$UU/uuplugin.identity" || { install_fail "替换身份补丁副本失败"; return 0; }
+        cp "$meta_new" "$UU/uu-identity.meta.new.$$" && mv -f "$UU/uu-identity.meta.new.$$" "$UU/uu-identity.meta" || { install_fail "替换补丁元数据失败"; return 0; }
+    fi
+    if [ -f "$tmp/uu.conf" ]; then
+        sed -i 's/^log_level=.*/log_level=info/' "$tmp/uu.conf"
+        cp "$tmp/uu.conf" "$UU/uu.conf"
+    fi
+    if [ -f "$tmp/xuplugin-guardian" ]; then
+        cp "$tmp/xuplugin-guardian" "$UU/xuplugin-guardian.new.$$" && chmod 0755 "$UU/xuplugin-guardian.new.$$" && mv -f "$UU/xuplugin-guardian.new.$$" "$UU/xuplugin-guardian"
+    fi
+    /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
+    local want="uuplugin.identity"; [ "$profile" = "openwrt" ] && want="uuplugin.orig"
+    local verify_ok=0
+    if verify_running "$want"; then
+        local gotnew; gotnew="$(get_cur_version)"
+        if [ -z "$gotnew" ] || [ "$gotnew" = "$FETCH_VERSION" ]; then verify_ok=1; fi
+    fi
+    if [ "$verify_ok" != "1" ]; then
+        restore_from_dir "$bdir"
+        /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
+        local rb=0
+        verify_running "$want" && rb=1
+        printf '{"ok":false,"error":"verify_failed","rolled_back":%s,"backup":"%s","message":"新版本启动验证失败，已%s更新前版本；备份保留于 %s"}\n' "$([ "$rb" = "1" ] && echo true || echo false)" "$(jesc "$bdir")" "$([ "$rb" = "1" ] && echo '恢复' || echo '尝试恢复')" "$(jesc "$bdir")"
+        return 0
+    fi
+    rm -rf /tmp/uu_update
+    printf '{"ok":true,"new_version":"%s","new_sha":"%s","backup":"%s","backup_version":"%s","message":"已更新到 %s，身份补丁已自动生成并通过启动验证；确认无误后可删除备份"}\n' \
+        "$(jesc "$FETCH_VERSION")" "$(jesc "$newsha")" "$(jesc "$bdir")" "$(jesc "$cur")" "$(jesc "$FETCH_VERSION")"
+}
+cmd_rollback() {
+    local bdir
+    bdir="$(latest_backup)"
+    if [ -z "$bdir" ] || [ ! -f "$bdir/uuplugin.orig" ]; then
+        printf '{"ok":false,"error":"no_backup","message":"没有可用的更新前备份"}\n'
+        return 0
+    fi
+    local bver; bver="$(backup_version "$bdir")"
+    local profile; profile="$(get_u profile)"; [ -z "$profile" ] && profile="h3c"
+    restore_from_dir "$bdir"
+    /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
+    local want="uuplugin.identity"; [ "$profile" = "openwrt" ] && want="uuplugin.orig"
+    if ! verify_running "$want"; then
+        printf '{"ok":false,"error":"rollback_verify_failed","message":"已恢复备份文件，但服务未能按预期运行；备份保留于 %s"}\n' "$(jesc "$bdir")"
+        return 0
+    fi
+    local cur_now; cur_now="$(get_cur_version)"
+    [ -n "$cur_now" ] || cur_now="$bver"
+    rm -rf "$bdir"
+    rm -rf /tmp/uu_update
+    printf '{"ok":true,"restored_version":"%s","message":"已回滚到更新前版本 %s 并重启服务"}\n' "$(jesc "$cur_now")" "$(jesc "$cur_now")"
+}
+cmd_cleanup_backup() {
+    local n=0 b
+    if [ -d "$BACKUP_ROOT" ]; then
+        for b in "$BACKUP_ROOT"/*; do
+            [ -e "$b" ] || continue
+            rm -rf "$b" && n=$((n + 1))
+        done
+        rmdir "$BACKUP_ROOT" 2>/dev/null || true
+    fi
+    printf '{"ok":true,"removed":%d,"message":"已删除 %d 个更新前备份"}\n' "$n" "$n"
+}
+oc_env_kind() {
+    if nft list chain inet fw4 mangle_prerouting >/dev/null 2>&1 && nft list chain inet fw4 dstnat 2>/dev/null | grep -q 'openclash'; then
+        echo "nft"
+    elif iptables -t mangle -L PREROUTING -n >/dev/null 2>&1 && iptables -t nat -L PREROUTING -n 2>/dev/null | grep -q 'openclash'; then
+        echo "iptables"
+    else
+        echo "none"
+    fi
+}
+oc_clash_tun_ok() {
+    ip rule 2>/dev/null | grep -qE 'fwmark 0x162' && ip route show table 354 2>/dev/null | grep -q '^default'
+}
+oc_devices() {
+    ip rule 2>/dev/null | sed -n 's/.*from \([0-9.]*\) lookup [0-9][0-9]*.*/\1/p' | sort -u
+}
+oc_rule_count() {
+    local rules
+    rules=$({ nft -a list chain inet fw4 mangle_prerouting 2>/dev/null; nft -a list chain inet fw4 dstnat 2>/dev/null; iptables -t mangle -S PREROUTING 2>/dev/null; iptables -t nat -S PREROUTING 2>/dev/null; })
+    printf '%s\n' "$rules" | grep -oE "UU-ROUTE-[0-9.]+" | wc -l | tr -d ' \n'
+}
+oc_running() {
+    local p
+    [ -f "$UU_ROUTE_PID" ] || return 1
+    p="$(cat "$UU_ROUTE_PID" 2>/dev/null)"
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+case "$1" in
+    status) cmd_status ;;
+    check-update) cmd_check_update ;;
+    apply-update) cmd_apply_update ;;
+    rollback) cmd_rollback ;;
+    cleanup-backup) cmd_cleanup_backup ;;
+    *) echo "usage: $0 status|check-update|apply-update|rollback|cleanup-backup" >&2; exit 2 ;;
+esac

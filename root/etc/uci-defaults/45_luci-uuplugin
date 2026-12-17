@@ -1,0 +1,12 @@
+#!/bin/sh
+
+uci -q batch <<-EOF >/dev/null
+	delete ucitrack.@uuplugin[-1]
+	add ucitrack uuplugin
+	set ucitrack.@uuplugin[-1].init=uuplugin
+	commit ucitrack
+EOF
+chmod 0755 /etc/init.d/uuplugin /usr/libexec/uu-adapter /usr/libexec/uu-route.sh /usr/sbin/uu-identity-autopatch
+chmod 0644 /etc/config/uuplugin /usr/libexec/uu-identity-payload.bin /usr/lib/lua/luci/controller/uuplugin.lua /usr/lib/lua/luci/model/cbi/uuplugin.lua /usr/lib/lua/luci/view/uuplugin/uuplugin_qcode.htm /usr/lib/lua/luci/view/uuplugin/uuplugin_status.htm /www/uuandriod.png /www/uuios.png
+rm -f /tmp/luci-indexcache
+exit 0

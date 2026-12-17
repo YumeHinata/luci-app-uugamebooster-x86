@@ -1,0 +1,6 @@
+config uuplugin
+	option enabled '0'
+	option profile 'h3c'
+	option model 'NX30Pro'
+	option addfw '0'
+	option openclash_rule '0'

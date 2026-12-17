@@ -1,0 +1,229 @@
+<script type="text/javascript">//<![CDATA[
+XHR.poll(3, '<%=url([[admin]], [[services]], [[uuplugin]], [[status]])%>', null,
+	function(x, data) {
+		var tb = document.getElementById('uuplugin_status');
+		if (data && tb) {
+			if (data.running) {
+				tb.innerHTML = '<em><b><font color="green">UU GameAcc <%:运行中%></font></b></em>';
+			} else {
+				tb.innerHTML = '<em><b><font color="red">UU GameAcc <%:未运行%></font></b></em>';
+			}
+		}
+	}
+);
+//]]>
+</script>
+<fieldset class="cbi-section">
+	<p id="uuplugin_status">
+		<em><%:Collecting data...%></em>
+	</p>
+</fieldset>
+
+<fieldset class="cbi-section">
+	<legend><%:官方版本与身份补丁%></legend>
+	<table class="table">
+		<tr><td><%:当前身份渠道%></td><td id="uu_adapter_profile">-</td></tr>
+		<tr><td><%:设备型号 (Device Model)%></td><td id="uu_adapter_model">-</td></tr>
+		<tr><td><%:官方原版版本%></td><td id="uu_adapter_curver">-</td></tr>
+		<tr><td><%:官方原版 SHA-256%></td><td id="uu_adapter_sha" style="word-break:break-all;">-</td></tr>
+		<tr><td><%:身份运行副本%></td><td id="uu_adapter_runtime" style="word-break:break-all;">-</td></tr>
+		<tr><td><%:补丁状态%></td><td id="uu_adapter_patch">-</td></tr>
+		<tr><td><%:官方最新版本%></td><td id="uu_adapter_latest">-</td></tr>
+		<tr><td><%:更新提示%></td><td id="uu_adapter_update">-</td></tr>
+		<tr><td><%:更新前备份%></td><td id="uu_adapter_backup" style="word-break:break-all;">-</td></tr>
+		<tr><td><%:OpenClash 规则%></td><td id="uu_adapter_oc_state">-</td></tr>
+		<tr><td><%:OpenClash 环境%></td><td id="uu_adapter_oc_env">-</td></tr>
+		<tr><td><%:当前加速设备%></td><td id="uu_adapter_oc_devices">-</td></tr>
+		<tr><td><%:已插入规则%></td><td id="uu_adapter_oc_rules">-</td></tr>
+		<tr><td><%:OpenClash 日志%></td><td id="uu_adapter_oc_log" style="word-break:break-all;">-</td></tr>
+	</table>
+	<div style="margin-top:8px;">
+		<input type="button" class="btn cbi-button cbi-button-action" value="<%:检查官方更新%>" onclick="uuCheckUpdate()" />
+		&nbsp;
+		<input type="button" id="uu_apply_update_btn" class="btn cbi-button cbi-button-apply" value="<%:下载并自动生成补丁更新%>" onclick="uuApplyUpdate()" style="display:none;" />
+		&nbsp;
+		<input type="button" id="uu_rollback_btn" class="btn cbi-button cbi-button-remove" value="<%:回滚到更新前版本%>" onclick="uuRollback()" style="display:none;" />
+		&nbsp;
+		<input type="button" id="uu_cleanup_btn" class="btn cbi-button cbi-button-neutral" value="<%:删除备份%>" onclick="uuCleanupBackup()" style="display:none;" />
+	</div>
+	<div id="uu_adapter_msg" style="margin-top:8px;white-space:pre-wrap;"></div>
+</fieldset>
+
+<script type="text/javascript">//<![CDATA[
+var uuAdapterStatusUrl = '<%=url([[admin]], [[services]], [[uuplugin]], [[adapter_status]])%>';
+var uuCheckUpdateUrl = '<%=url([[admin]], [[services]], [[uuplugin]], [[check_update]])%>';
+var uuApplyUpdateUrl = '<%=url([[admin]], [[services]], [[uuplugin]], [[apply_update]])%>';
+var uuRollbackUrl = '<%=url([[admin]], [[services]], [[uuplugin]], [[rollback]])%>';
+var uuCleanupBackupUrl = '<%=url([[admin]], [[services]], [[uuplugin]], [[cleanup_backup]])%>';
+var uuStatusTimer = null;
+var uuStatusRetries = 0;
+var UU_STATUS_RETRY_MAX = 15;
+
+function uuGetJson(url, cb) {
+	var r = new XMLHttpRequest();
+	r.open('GET', url, true);
+	r.onreadystatechange = function() {
+		if (r.readyState === 4) {
+			var j = null;
+			try { j = JSON.parse(r.responseText); } catch (e) {}
+			cb(r.status, j);
+		}
+	};
+	try { r.send(); } catch (e) { cb(0, null); }
+}
+function uuSetText(id, text) {
+	var e = document.getElementById(id);
+	if (e) e.textContent = text;
+}
+function uuMsg(text) {
+	uuSetText('uu_adapter_msg', text || '');
+}
+function uuRenderStatus(d) {
+	if (!d || !d.ok) return;
+	uuSetText('uu_adapter_profile', d.profile || '-');
+	uuSetText('uu_adapter_model', d.model || '-');
+	uuSetText('uu_adapter_curver', d.current_version || '-');
+	uuSetText('uu_adapter_sha', d.official_sha || '-');
+	uuSetText('uu_adapter_runtime', (d.expected_runtime || '-') + (d.runtime_exists ? '  [存在]' : '  [缺失]'));
+	var pe = document.getElementById('uu_adapter_patch');
+	if (pe) {
+		pe.textContent = (d.patch_ok ? '成功：' : '异常：') + (d.patch_message || d.patch_state || '-');
+		pe.style.color = d.patch_ok ? 'green' : 'red';
+		pe.style.fontWeight = 'bold';
+	}
+	uuSetText('uu_adapter_latest', d.latest_version || '尚未检查');
+	var ue = document.getElementById('uu_adapter_update');
+	var btn = document.getElementById('uu_apply_update_btn');
+	if (d.latest_version) {
+		if (d.update_available) {
+			ue.textContent = '发现官方新版本 ' + d.latest_version + '（当前 ' + (d.current_version || '?') + '），可点击“下载并自动生成补丁更新”';
+			ue.style.color = 'orange';
+			if (btn) btn.style.display = '';
+		} else {
+			ue.textContent = '当前已是最新版本';
+			ue.style.color = 'green';
+			if (btn) btn.style.display = 'none';
+		}
+	} else {
+		ue.textContent = '尚未检查，请点击“检查官方更新”';
+		ue.style.color = '';
+		if (btn) btn.style.display = 'none';
+	}
+	var be = document.getElementById('uu_adapter_backup');
+	var rbtn = document.getElementById('uu_rollback_btn');
+	var cbtn = document.getElementById('uu_cleanup_btn');
+	if (d.backup_available) {
+		if (be) be.textContent = (d.backup_version ? (d.backup_version + ' 的更新前备份') : '有可用更新前备份') + (d.backup_created ? ('（' + d.backup_created + '）') : '');
+		if (rbtn) rbtn.style.display = '';
+		if (cbtn) cbtn.style.display = '';
+	} else {
+		if (be) be.textContent = '无备份';
+		if (rbtn) rbtn.style.display = 'none';
+		if (cbtn) cbtn.style.display = 'none';
+	}
+	var oce = document.getElementById('uu_adapter_oc_state');
+	if (oce) {
+		var ocState, ocColor;
+		if (d.openclash_rule && d.openclash_running) {
+			ocState = '已启用，守护运行中（随 UU 服务开机自启）'; ocColor = 'green';
+		} else if (d.openclash_rule) {
+			if (uuStatusRetries < UU_STATUS_RETRY_MAX) {
+				ocState = '已勾选，正在等待守护启动…'; ocColor = 'orange';
+			} else {
+				ocState = '已勾选，但守护未运行（请确认 UU 服务已启用并重启）'; ocColor = 'red';
+			}
+		} else {
+			ocState = '未启用（在下方勾选 OpenClash 防火墙兼容规则）'; ocColor = '';
+		}
+		oce.textContent = ocState;
+		oce.style.color = ocColor;
+		oce.style.fontWeight = 'bold';
+	}
+	var ocee = document.getElementById('uu_adapter_oc_env');
+	if (ocee) {
+		var ocEnv = (d.openclash_env === 'nft') ? 'fw4/nft OpenClash 拦截链正常' : ((d.openclash_env === 'iptables') ? 'iptables OpenClash 拦截链正常' : '未检测到 OpenClash 拦截点');
+		ocEnv += d.openclash_clash_tun_ok ? '；Clash TUN 分流可用（fwmark 0x162 / 表354）' : '；未检测到 fwmark 0x162 / 表354（TCP 走纯 accept 降级）';
+		ocee.textContent = ocEnv;
+	}
+	uuSetText('uu_adapter_oc_devices', (d.openclash_device_count > 0) ? ((d.openclash_devices || []).join(', ') + '（' + d.openclash_device_count + ' 台）') : '无');
+	uuSetText('uu_adapter_oc_rules', (d.openclash_rule_count || 0) + ' 条');
+	uuSetText('uu_adapter_oc_log', d.openclash_log_tail || '-');
+}
+function uuLoadStatus() {
+	if (uuStatusTimer) { clearTimeout(uuStatusTimer); uuStatusTimer = null; }
+	uuGetJson(uuAdapterStatusUrl, function(st, d) {
+		if (st === 200 && d && d.ok) {
+			uuRenderStatus(d);
+			if (d.openclash_rule && !d.openclash_running && uuStatusRetries < UU_STATUS_RETRY_MAX) {
+				uuStatusRetries++;
+				uuStatusTimer = setTimeout(uuLoadStatus, 1500);
+			} else if (d.openclash_running || !d.openclash_rule) {
+				uuStatusRetries = 0;
+			}
+		} else {
+			uuMsg('读取补丁状态失败');
+		}
+	});
+}
+function uuCheckUpdate() {
+	uuMsg('正在检查官方更新...');
+	uuGetJson(uuCheckUpdateUrl, function(st, d) {
+		if (d && d.ok) {
+			if (d.update_available)
+				uuMsg('检查完成：发现官方新版本 ' + d.latest_version + '（当前 ' + d.current_version + '）');
+			else
+				uuMsg('检查完成：当前已是最新版本（' + (d.current_version || d.latest_version || '-') + '）');
+			uuLoadStatus();
+		} else {
+			uuMsg('检查更新失败：' + ((d && d.error) || ('HTTP ' + st)));
+		}
+	});
+}
+function uuApplyUpdate() {
+	if (!confirm('确认下载官方最新版本、自动检测并生成全新身份补丁后更新？\n更新前会自动备份当前官方原版和补丁，服务会短暂重启；若新版本启动验证失败会自动回滚。')) return;
+	uuMsg('正在下载并校验官方更新包，自动生成身份补丁...');
+	uuGetJson(uuApplyUpdateUrl, function(st, d) {
+		if (d && d.ok) {
+			uuMsg('更新成功：' + (d.message || ''));
+		} else if (d) {
+			uuMsg('未更新：' + (d.message || d.error || '未知错误'));
+		} else {
+			uuMsg('更新请求失败（HTTP ' + st + '）');
+		}
+		setTimeout(uuLoadStatus, 1500);
+	});
+}
+function uuRollback() {
+	if (!confirm('确认回滚到更新前的官方版本和身份补丁？\n当前服务会停止并切换到备份版本后重启。')) return;
+	uuMsg('正在回滚到更新前版本...');
+	uuGetJson(uuRollbackUrl, function(st, d) {
+		if (d && d.ok) {
+			uuMsg('回滚成功：' + (d.message || ''));
+		} else if (d) {
+			uuMsg('回滚失败：' + (d.message || d.error || '未知错误'));
+		} else {
+			uuMsg('回滚请求失败（HTTP ' + st + '）');
+		}
+		setTimeout(uuLoadStatus, 1500);
+	});
+}
+function uuCleanupBackup() {
+	if (!confirm('确认删除更新前备份？删除后将无法回滚到旧版本。')) return;
+	uuMsg('正在删除备份...');
+	uuGetJson(uuCleanupBackupUrl, function(st, d) {
+		if (d && d.ok) {
+			uuMsg('备份已删除：' + (d.message || ''));
+			setTimeout(uuLoadStatus, 800);
+		} else if (d) {
+			uuMsg('删除备份失败：' + (d.message || d.error || '未知错误'));
+		} else {
+			uuMsg('删除备份请求失败（HTTP ' + st + '）');
+		}
+	});
+}
+if (document.readyState === 'loading')
+	document.addEventListener('DOMContentLoaded', uuLoadStatus);
+else
+	uuLoadStatus();
+//]]>
+</script>

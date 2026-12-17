@@ -1,0 +1,276 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=99
+STOP=15
+
+CONF="uuplugin"
+# Run the binary the package installs.  An earlier revision copied/symlinked it
+# into /var/tmp/uu and ran that path, which left procd exec'ing a dangling path
+# after any reinstall: the service then "started" with rc=0 but no process.
+PROG="/opt/uu-official/uuplugin"
+# Runtime state is private to the native implementation.
+UU_CONF="/opt/uu-official/uu.conf"
+UU_INFO="/var/tmp/uu-native/h3c_info"
+UU_DIR="/usr/share/uuplugin"
+GUARDIAN_BIN="/usr/bin/xuplugin-guardian"
+NATIVE_TUN="tun2163"
+NATIVE_TUN_IP="172.19.216.3"
+NATIVE_TABLE=2163
+NATIVE_MARK=0x2163
+NATIVE_PIDFILE="/var/run/uuplugin-native.pid"
+
+# Resolve the MAC used as the device identity at load time.  These must not be
+# written as `[ -z "$SN" ] && SN=...`: when SN is already set the compound
+# command exits 1, and that status is what this sourced file returns to
+# /etc/rc.common - which then never dispatches start_service at all.
+SN=$(ip addr show br-lan 2>/dev/null | grep "link/ether" | awk '{print $2}')
+if [ -z "$SN" ]; then
+	SN=$(cat /sys/class/net/eth0/address 2>/dev/null)
+fi
+if [ -z "$SN" ]; then
+	SN="00:00:00:00:00:00"
+fi
+:
+
+setup_environment() {
+	local mac="$SN"
+	local sn_nocolon=$(echo "$mac" | tr -d ':')
+
+	# SN: UCI override → factoryinfo → numeric derivation from MAC
+	local sn=$(uci -q get uuplugin.@uuplugin[0].sn)
+	if [ -z "$sn" ] && [ -f /usr/uufactory/factoryinfo ]; then
+		sn=$(grep '^manucode=' /usr/uufactory/factoryinfo | cut -d'=' -f2)
+	fi
+	if [ -z "$sn" ]; then
+		# Server requires 20-digit numeric SN; derive deterministically from MAC
+		local mac_num=$(echo "$sn_nocolon" | tr 'abcdef' '012345')
+		sn="5534${mac_num}00000000"
+		sn=$(echo "$sn" | cut -c1-20)
+	fi
+
+	mkdir -p /var/tmp/uu-native
+
+	cat > "$UU_INFO" << EOF
+productname=NX30Pro
+ethaddr=$mac
+hardversion=VER.A
+bootversion=100
+manucode=$sn
+EOF
+
+	# Identity files outside the native runtime directory are read-only inputs.
+	:
+}
+
+cleanup_legacy_route() {
+	local legacy=0 lp
+	if [ -f /etc/uu_route.sh ]; then
+		legacy=1
+		sh /etc/uu_route.sh uninstall self >/dev/null 2>&1 || true
+	fi
+	if [ -x /etc/init.d/uu_route ]; then
+		legacy=1
+		/etc/init.d/uu_route stop >/dev/null 2>&1 || true
+	fi
+	if [ "$legacy" = "1" ]; then
+		if [ -f /tmp/uu_route.pid ]; then
+			lp="$(cat /tmp/uu_route.pid 2>/dev/null)"
+			[ -n "$lp" ] && kill "$lp" 2>/dev/null || true
+		fi
+		rm -f /etc/rc.d/S98uu_route /etc/rc.d/K10uu_route /etc/init.d/uu_route /etc/uu_route.sh
+		rm -f /tmp/uu_route.pid /tmp/uu_route.mon /tmp/uu_route.mon.pid
+	fi
+}
+
+start_service() {
+	cleanup_legacy_route
+	config_load "$CONF"
+
+	local enabled model addfw openclash_rule
+	enabled="$(uci -q get uuplugin.@uuplugin[0].enabled)"
+	[ -z "$enabled" ] && enabled=0
+	openclash_rule="$(uci -q get uuplugin.@uuplugin[0].openclash_rule)"
+	[ -z "$openclash_rule" ] && openclash_rule=0
+	if [ "$enabled" != "1" ]; then
+		[ -x /usr/libexec/uu-route.sh ] && /usr/libexec/uu-route.sh cleanup >/dev/null 2>&1 || true
+		return 1
+	fi
+	addfw="$(uci -q get uuplugin.@uuplugin[0].addfw)"
+	[ -z "$addfw" ] && addfw=0
+
+	profile="$(uci -q get uuplugin.@uuplugin[0].profile)"
+	[ -z "$profile" ] && profile="h3c"
+	model="$(uci -q get uuplugin.@uuplugin[0].model)"
+	if [ -z "$model" ]; then
+		if [ "$profile" = "openwrt" ]; then model="OpenWrt"; else model="NX30Pro"; fi
+	fi
+	mkdir -p /var/tmp/uu-native
+	if [ "$profile" = "openwrt" ]; then
+		PROG="/opt/uu-official/uuplugin.orig"
+		printf "enabled=0\n" > /tmp/uu_identity.conf
+	else
+		PROG="/opt/uu-official/uuplugin.identity"
+		local ident_type ident_model ident_hostname model_cache
+		ident_type="$profile"
+		ident_model="$model"
+		case "$profile" in
+			h3c) ident_hostname="h3c_$model" ;;
+			huawei) ident_hostname="huawei_$model" ;;
+			360) ident_hostname="360_$model" ;;
+			*) ident_hostname="${profile}_${model}" ;;
+		esac
+		model_cache="0xb7cf40"
+		if [ -f /opt/uu-official/uu-identity.meta ]; then
+			model_cache="$(awk -F= '/^MODEL_CACHE=/{print $2; exit}' /opt/uu-official/uu-identity.meta 2>/dev/null)"
+			[ -z "$model_cache" ] && model_cache="0xb7cf40"
+		fi
+		cat > /tmp/uu_identity.conf << IDEOF
+enabled=1
+type=$ident_type
+model=$ident_model
+hostname=$ident_hostname
+model_cache=$model_cache
+IDEOF
+	fi
+
+	# Architecture detection
+	local cputype cpucore
+	cputype=$(uname -ms | tr ' ' '_' | tr '[A-Z]' '[a-z]')
+	case "$cputype" in
+		*x86_64*) cpucore="x86_64" ;;
+		*aarch64*|*armv8*) cpucore="aarch64" ;;
+		*armv*) cpucore="arm" ;;
+		*mips*)
+			local mipstype=$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit}')
+			[ "$mipstype" != "0" ] && cpucore="mipsel" || cpucore="mips"
+			;;
+	esac
+
+	if [ -z "$cpucore" ]; then
+		echo "uuplugin: unsupported architecture: $cputype"
+		return 1
+	fi
+
+	# Deploy binary and config to the native runtime directory
+	mkdir -p /var/tmp/uu-native
+	rm -f "$NATIVE_PIDFILE"
+	if [ ! -x "$PROG" ]; then
+		echo "uuplugin: $PROG is missing or not executable; reinstall the package" >&2
+		return 1
+	fi
+	if [ ! -e "$UU_CONF" ]; then
+		if [ -f "$UU_DIR/uu.conf" ]; then
+			cp "$UU_DIR/uu.conf" "$UU_CONF"
+		else
+			echo "log_level=info" > "$UU_CONF"
+		fi
+	fi
+
+	# Setup runtime environment
+	setup_environment
+
+	local lan_ip=$(uci -q get network.lan.ipaddr 2>/dev/null || echo "192.168.1.1")
+	local wan_ip=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || echo "0.0.0.0")
+	local wan_iface=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+	[ -n "$wan_iface" ] || wan_iface=eth0
+	local uu_sn=$(grep '^manucode=' "$UU_INFO" 2>/dev/null | cut -d'=' -f2)
+	[ -z "$uu_sn" ] && uu_sn=$(echo "$SN" | tr -d ':')
+
+	local uu_ver="14.12.2"
+	echo "uuplugin: starting $PROG v$uu_ver (arch=$cpucore, model=$model)"
+
+	# Generate entry.sh wrapper (procd env unreliable on some versions)
+	cat > /var/tmp/uu-native/entry.sh << ENTRYEOF
+#!/bin/sh
+export DEVICE_TYPE=router
+export UU_VENDOR=h3c
+export UU_MODEL=h3c-nx30pro
+export UU_PLUGIN_VESION=v14.4.20
+export UU_FIRMWARE_VERSION=1.0.0
+export UU_LAN_IP="$lan_ip"
+export UU_LAN_NAME=br-lan
+export UU_WAN_IP="$wan_ip"
+export UU_WAN_NAME="$wan_iface"
+export DEVICE_MAC="$SN"
+export DEVICE_IP=127.0.0.1
+export DEVICE_FWMARK=$NATIVE_MARK
+export DEVICE_LINK_TYPE=ethernet
+export TUN_IP=$NATIVE_TUN_IP
+export TUN_NAME=$NATIVE_TUN
+export UU_TUN_NAME=$NATIVE_TUN
+export UU_TUN_IP=$NATIVE_TUN_IP
+export UU_OPENCLASH_COMPAT="$addfw"
+export ROUTE_DEFAULT_TABLE=main
+export ROUTE_FWMARK_TABLE=$NATIVE_TABLE
+export N_PR_H=0
+export HOME=/root
+export TZ=CST-8
+export UU_SN="$uu_sn"
+export RANDOM_UUID=default
+echo \$\$ > "$NATIVE_PIDFILE"
+cd "$(dirname "$PROG")" || exit 1
+exec "$PROG" "$UU_CONF"
+ENTRYEOF
+	chmod +x /var/tmp/uu-native/entry.sh
+
+	procd_open_instance uuplugin
+	procd_set_param command /var/tmp/uu-native/entry.sh
+	procd_set_param pidfile "$NATIVE_PIDFILE"
+	procd_set_param limits core="unlimited"
+	# retry 0 means "restart forever": a binary that fails immediately then spins
+	# up an endless series of half-started instances, each of which leaked a
+	# guardian.  Five tries, then give up loudly.
+	procd_set_param respawn 3600 5 5
+	# Without this, `stop` waits indefinitely for a process that ignores SIGTERM,
+	# which also wedged any package upgrade (prerm calls stop).
+	procd_set_param term_timeout 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$openclash_rule" = "1" ] && [ -x /usr/libexec/uu-route.sh ]; then
+		procd_open_instance uu_route
+		procd_set_param command /usr/libexec/uu-route.sh watch
+		procd_set_param respawn 3600 5 5
+		procd_set_param term_timeout 5
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_close_instance
+	else
+		[ -x /usr/libexec/uu-route.sh ] && /usr/libexec/uu-route.sh cleanup >/dev/null 2>&1 || true
+	fi
+}
+
+stop_service() {
+	cleanup_legacy_route
+	# SIGTERM first: the binary's handler runs the full native cleanup
+	# (data plane, nft tables, policy rules) before exiting.  rc.common's
+	# stop() then calls procd_kill, which removes the control file and
+	# escalates SIGTERM -> SIGKILL after term_timeout if the process hangs;
+	# any state that escalation strands is reclaimed deterministically by
+	# the next start (NftManager startup sweep), never by broad kills here.
+	#
+	# Only signal a pid whose /proc cmdline is actually our binary: a stale
+	# pidfile from a crashed instance may have had its pid recycled.
+	if [ -f "$NATIVE_PIDFILE" ]; then
+		pid=$(cat "$NATIVE_PIDFILE" 2>/dev/null)
+		if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+			cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+			case "$cmd" in
+				"$PROG $UU_CONF "*) kill "$pid" 2>/dev/null || true ;;
+			esac
+		fi
+		rm -f "$NATIVE_PIDFILE"
+	fi
+	pkill -f '^/usr/bin/uuplugin /var/tmp/uu-native/uu.conf$' 2>/dev/null || true
+	pkill -f '^/opt/uu-official/uuplugin ' 2>/dev/null || true
+	rm -f /var/run/uuplugin.pid
+	[ -x /usr/libexec/uu-route.sh ] && /usr/libexec/uu-route.sh cleanup >/dev/null 2>&1 || true
+	rm -f /tmp/uu_route.pid /tmp/uu_route.mon.pid
+}
+
+reload_service() {
+	stop
+	start
+}

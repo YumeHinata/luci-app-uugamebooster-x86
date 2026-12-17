@@ -1,0 +1,181 @@
+#!/usr/bin/perl
+# Auto-detect and build an identity-patched x86 uuplugin runtime from an official binary.
+# Usage: uu-identity-autopatch <official> <payload.bin> <out> <meta>
+use strict;
+use warnings;
+
+my ($official, $payload_path, $out, $meta) = @ARGV;
+die "usage: $0 <official> <payload.bin> <out> <meta>\n" unless $official && $payload_path && $out && $meta;
+
+sub slurp {
+    my ($p) = @_;
+    open my $fh, '<:raw', $p or die "open $p: $!\n";
+    local $/;
+    my $d = <$fh>;
+    close $fh;
+    return $d;
+}
+sub wr_file {
+    my ($p, $d) = @_;
+    open my $fh, '>:raw', $p or die "write $p: $!\n";
+    print $fh $d;
+    close $fh;
+}
+sub align_up { my ($x, $a) = @_; return int(($x + $a - 1) / $a) * $a; }
+sub find_all {
+    my ($d, $pat) = @_;
+    my @r; my $pos = 0;
+    while (($pos = index($d, $pat, $pos)) >= 0) { push @r, $pos; $pos++; }
+    return @r;
+}
+sub sha256_file {
+    my ($p) = @_;
+    open my $ph, '-|', 'sha256sum', $p or die "sha256sum $p: $!\n";
+    my $line = <$ph>;
+    close $ph;
+    die "sha256sum failed for $p\n" unless defined $line && $line =~ /^([0-9a-f]{64})\s/;
+    return $1;
+}
+
+my $official_sha = sha256_file($official);
+my $data = slurp($official);
+die "not ELF\n" unless substr($data, 0, 4) eq "\x7fELF";
+my ($etype, $emachine) = unpack('v v', substr($data, 16, 4));
+die "not x86-64 ET_EXEC\n" unless $etype == 2 && $emachine == 62;
+my $phoff = unpack('Q<', substr($data, 32, 8));
+my ($phentsize, $phnum) = unpack('v v', substr($data, 54, 4));
+die "bad phdr\n" unless $phentsize >= 56 && $phnum > 0;
+
+my @ph;
+my $base;
+my ($rw_i, $rw);
+for my $i (0 .. $phnum - 1) {
+    my $o = $phoff + $i * $phentsize;
+    my ($type, $flags, $offset, $vaddr, $paddr, $filesz, $memsz, $align) =
+        unpack('V V Q< Q< Q< Q< Q< Q<', substr($data, $o, 56));
+    $ph[$i] = { type => $type, flags => $flags, offset => $offset, vaddr => $vaddr,
+                filesz => $filesz, memsz => $memsz, hdr => $o };
+    if ($type == 1 && !defined($base)) { $base = $vaddr - $offset; }
+    if ($type == 1 && ($flags & 2) && !defined($rw)) { $rw_i = $i; $rw = $ph[$i]; }
+}
+die "no mapping base\n" unless defined $base;
+die "no RW LOAD\n" unless defined $rw;
+
+my $lit_pt_off = index($data, "openwrt-x86_64\0");
+die "plugin_type literal not found\n" if $lit_pt_off < 0;
+my $lit_open_off = index($data, "openwrt\0");
+die "openwrt literal not found\n" if $lit_open_off < 0;
+my $lit_model_off = index($data, "OpenWrt\0");
+die "OpenWrt literal not found\n" if $lit_model_off < 0;
+my $va_pt = $base + $lit_pt_off;
+my $va_open = $base + $lit_open_off;
+my $va_model = $base + $lit_model_off;
+
+# CheckBound builder prologue (v14.12.2/v14.14.4 layout).
+my $hook_re = qr/\x55\x48\x89\xe5\x41\x56\x41\x54\x53\x48\x89\xfb\x48\x81\xec\xf8\x00\x00\x00\x44\x8b\x1d....\x45\x85/s;
+my @hook_hits;
+while ($data =~ /$hook_re/g) { push @hook_hits, $-[0]; }
+die "CheckBound prologue signature matched " . scalar(@hook_hits) . " times\n" unless @hook_hits == 1;
+my $hook_off = $hook_hits[0];
+my $hook_va = $base + $hook_off;
+my $pro = substr($data, $hook_off, 12);
+die "unexpected hook prologue\n" unless $pro eq "\x55\x48\x89\xe5\x41\x56\x41\x54\x53\x48\x89\xfb";
+
+# /router type builder pattern.
+my $pat_router = "\x53\xba" . pack('V', $va_open + 7) . "\x48\x89\xfb\xbe" . pack('V', $va_open) . "\x48\x89\x07";
+my @rout = find_all($data, $pat_router);
+die "router pattern matched " . scalar(@rout) . " times\n" unless @rout == 1;
+my $rout_off = $rout[0];
+substr($data, $rout_off + 2, 4) = pack('V', $va_pt + 3);
+substr($data, $rout_off + 10, 4) = pack('V', $va_pt);
+
+# Model cache global address from model getter near OpenWrt literal refs.
+my @model_refs = find_all($data, pack('V', $va_model));
+my $model_cache = 0;
+my $rw_lo = $rw->{vaddr};
+my $rw_hi = $rw->{vaddr} + $rw->{memsz};
+for my $p (@model_refs) {
+    my $lo = $p - 0x80; $lo = 0 if $lo < 0;
+    my $hi = $p + 0x240; $hi = length($data) if $hi > length($data);
+    my $win = substr($data, $lo, $hi - $lo);
+    while ($win =~ /\xbf(.{4})/sg) {
+        my $imm = unpack('V', $1);
+        if ($imm >= $rw_lo && $imm < $rw_hi) { $model_cache = $imm; last; }
+    }
+    last if $model_cache;
+}
+die "model cache address not found\n" unless $model_cache;
+
+# Explicit plugin_type length 14 -> 11 near references to plugin_type literal.
+my @len_patches;
+for my $p (find_all($data, pack('V', $va_pt))) {
+    my $lo = $p - 12; $lo = 0 if $lo < 0;
+    my $win = substr($data, $lo, $p - $lo);
+    for my $j (0 .. length($win) - 4) {
+        if (substr($win, $j, 4) eq "\x0e\x00\x00\x00") {
+            my $pre = $lo + $j - 1;
+            next if $pre < 0;
+            my $b = ord(substr($data, $pre, 1));
+            my $ok = ($b >= 0xb8 && $b <= 0xbf);
+            if (!$ok && $pre >= 1) {
+                my $b2 = ord(substr($data, $pre - 1, 1));
+                $ok = ($b2 == 0x41 && $b >= 0xb8 && $b <= 0xbf);
+            }
+            if ($ok) { substr($data, $lo + $j, 1) = "\x0b"; push @len_patches, $lo + $j; }
+        }
+    }
+}
+die "plugin_type length patch sites: " . scalar(@len_patches) . "\n" unless @len_patches >= 1;
+
+# Patch literal plugin_type to h3c-nx30pro (padded to original 15-byte slot).
+my $new_lit = "h3c-nx30pro\0\0\0\0";
+die "literal size mismatch\n" unless length($new_lit) == 15;
+substr($data, $lit_pt_off, 15) = $new_lit;
+
+# Inject payload + trampoline into extended RW LOAD (BSS-safe).
+my $payload = slurp($payload_path);
+die "payload missing UUHK\n" unless length($payload) >= 16 && substr($payload, 0, 4) eq 'UUHK';
+my $old_len = length($data);
+my $new_off = align_up($old_len, 0x1000);
+my $new_va = $rw->{vaddr} + ($new_off - $rw->{offset});
+if ($new_va < $rw->{vaddr} + $rw->{memsz}) {
+    $new_va = align_up($rw->{vaddr} + $rw->{memsz}, 0x1000);
+    $new_off = $rw->{offset} + ($new_va - $rw->{vaddr});
+}
+my $old_load_end = $rw->{offset} + $rw->{filesz};
+if ($new_off < $old_load_end) { die "injection overlaps RW load\n"; }
+if (length($data) < $new_off) { $data .= "\0" x ($new_off - length($data)); }
+substr($data, $old_load_end, $new_off - $old_load_end) = "\0" x ($new_off - $old_load_end);
+for my $i (0 .. $phnum - 1) {
+    next if $i == $rw_i || $ph[$i]{type} != 1;
+    if ($ph[$i]{vaddr} < $new_va + 0x1000 && $ph[$i]{vaddr} + $ph[$i]{memsz} > $new_va) {
+        die "injection collides with another LOAD\n";
+    }
+}
+my $pl_aligned = align_up(length($payload), 16);
+my $entry_va = $new_va + 16;
+my $tramp_va = $new_va + $pl_aligned;
+substr($payload, 8, 8) = pack('Q<', $tramp_va);
+$payload .= "\0" x ($pl_aligned - length($payload));
+my $rel_back = ($hook_va + 12) - ($tramp_va + 12 + 5);
+die "trampoline jump out of range\n" unless $rel_back >= -0x80000000 && $rel_back <= 0x7fffffff;
+my $tramp = $pro . "\xe9" . pack('l<', $rel_back);
+my $blob = $payload . $tramp;
+my $rel_hook = $entry_va - ($hook_va + 5);
+die "hook jump out of range\n" unless $rel_hook >= -0x80000000 && $rel_hook <= 0x7fffffff;
+substr($data, $hook_off, 12) = "\xe9" . pack('l<', $rel_hook) . ("\x90" x 7);
+$data .= $blob;
+my $new_filesz = $new_off + length($blob) - $rw->{offset};
+my $new_memsz = $new_filesz > $rw->{memsz} ? $new_filesz : $rw->{memsz};
+substr($data, $rw->{hdr} + 4, 4) = pack('V', $rw->{flags} | 1);
+substr($data, $rw->{hdr} + 32, 8) = pack('Q<', $new_filesz);
+substr($data, $rw->{hdr} + 40, 8) = pack('Q<', $new_memsz);
+wr_file($out, $data);
+chmod 0755, $out;
+my $runtime_sha = sha256_file($out);
+open my $mf, '>:raw', $meta or die "write $meta: $!\n";
+printf $mf "MODEL_CACHE=0x%x\nHOOK_VA=0x%x\nLITERAL_PLUGIN=0x%x\nLENGTH_PATCHES=%d\nOFFICIAL_SHA=%s\nRUNTIME_SHA=%s\n",
+    $model_cache, $hook_va, $va_pt, scalar(@len_patches), $official_sha, $runtime_sha;
+close $mf;
+print "patched $out hook=0x" . sprintf('%x', $hook_va) . " model_cache=0x" . sprintf('%x', $model_cache) .
+      " len_patches=" . scalar(@len_patches) . " blob=0x" . sprintf('%x', $new_va) . "\n";
