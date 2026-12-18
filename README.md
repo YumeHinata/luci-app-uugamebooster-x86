@@ -52,6 +52,18 @@ make package/luci-app-uugamebooster-x86/compile V=s
 opkg install luci-app-uugamebooster-x86_*.ipk
 ```
 
+### 身份 payload 编译
+
+仓库不包含预编译的 `uu-identity-payload.bin`。payload 源码位于 `src/payload_identity/`，`src/Makefile` 会在 OpenWrt 包编译阶段按顺序执行：
+
+1. 编译 `head.S` → `head.o`
+2. 编译 `payload.c` → `payload.o`
+3. 按 `linker.ld` 链接生成 `payload.elf`
+4. `objcopy -O binary` 生成 `uu-identity-payload.bin`
+5. 安装到 `/usr/libexec/uu-identity-payload.bin`
+
+执行 `make package/luci-app-uugamebooster-x86/compile V=s` 时会自动完成上述步骤，不需要也不应从仓库获取预编译二进制。
+
 ## 使用
 
 1. 进入 LuCI → **服务 → 网易UU游戏加速器**
