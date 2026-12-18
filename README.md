@@ -32,9 +32,22 @@
 - 仅适用于 x86_64，其他架构不适用
 - 包依赖会由 LuCI/opkg 处理：`kmod-tun`、`luci-compat`、`libstdcpp6`、`kmod-ipt-nat`、`curl`、`perl`、`ca-bundle`
 
+## 编译顺序
+
+仓库不包含预编译的 `uu-identity-payload.bin`。必须先编译 payload 源码生成二进制，然后再打包 ipk。在 OpenWrt SDK 中执行下面的编译命令时，会按顺序自动完成：
+
+1. 编译 `src/payload_identity/head.S` → `head.o`
+2. 编译 `src/payload_identity/payload.c` → `payload.o`
+3. 按 `src/payload_identity/linker.ld` 链接生成 `payload.elf`
+4. 使用 `objcopy -O binary` 生成 `uu-identity-payload.bin`
+5. 安装到打包目录的 `/usr/libexec/uu-identity-payload.bin`
+6. 最后打包生成 `bin/packages/x86_64/base/luci-app-uugamebooster-x86_*.ipk`
+
+也就是说，**必须先编译出 payload bin，再打包 ipk**，不能跳过前面的源码编译步骤。
+
 ## 安装
 
-从源码编译：
+从源码编译（会自动先编译 payload，再打包 ipk）：
 
 ```bash
 git clone https://github.com/YumeHinata/luci-app-uugamebooster-x86.git package/luci-app-uugamebooster-x86
@@ -51,18 +64,6 @@ make package/luci-app-uugamebooster-x86/compile V=s
 ```bash
 opkg install luci-app-uugamebooster-x86_*.ipk
 ```
-
-### 身份 payload 编译
-
-仓库不包含预编译的 `uu-identity-payload.bin`。payload 源码位于 `src/payload_identity/`，`src/Makefile` 会在 OpenWrt 包编译阶段按顺序执行：
-
-1. 编译 `head.S` → `head.o`
-2. 编译 `payload.c` → `payload.o`
-3. 按 `linker.ld` 链接生成 `payload.elf`
-4. `objcopy -O binary` 生成 `uu-identity-payload.bin`
-5. 安装到 `/usr/libexec/uu-identity-payload.bin`
-
-执行 `make package/luci-app-uugamebooster-x86/compile V=s` 时会自动完成上述步骤，不需要也不应从仓库获取预编译二进制。
 
 ## 使用
 
