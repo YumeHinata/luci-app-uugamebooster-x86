@@ -1,84 +1,76 @@
-name: Build and publish package
+name: Sync release package to package branch
 
 on:
-  push:
-    branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: package-branch
+  group: package-branch-sync
   cancel-in-progress: true
 
 jobs:
-  build-package:
+  sync-package:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout source
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" "$RUNNER_TEMP/source"
-
-      - name: Install SDK build prerequisites
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --reinstall coreutils
-          sudo apt-get install -y -qq build-essential gawk libncurses-dev file unzip rsync wget
-
-      - name: Download OpenWrt SDK
-        run: |
-          set -euo pipefail
-          SDK_URL="https://downloads.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-sdk-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
-          curl -fsSL "$SDK_URL" -o "$RUNNER_TEMP/sdk.tar.xz"
-          mkdir -p "$RUNNER_TEMP/sdk"
-          tar -xJf "$RUNNER_TEMP/sdk.tar.xz" -C "$RUNNER_TEMP/sdk"
-          SDK_DIR="$(find "$RUNNER_TEMP/sdk" -maxdepth 1 -type d -name 'openwrt-sdk-*' | head -n1)"
-          test -n "$SDK_DIR"
-          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
-
-      - name: Prepare OpenWrt feeds
-        run: |
-          set -euo pipefail
-          cd "$SDK_DIR"
-          ./scripts/feeds update luci
-          ./scripts/feeds install -a -p luci
-
-      - name: Build ipk from source
-        run: |
-          set -euo pipefail
-          cd "$SDK_DIR"
-          mkdir -p package/luci-app-uugamebooster-x86
-          rsync -a --exclude '.git' "$RUNNER_TEMP/source"/ package/luci-app-uugamebooster-x86/
-          chmod 0755 \
-            package/luci-app-uugamebooster-x86/root/etc/init.d/uuplugin \
-            package/luci-app-uugamebooster-x86/root/etc/uci-defaults/45_luci-uuplugin \
-            package/luci-app-uugamebooster-x86/root/usr/libexec/uu-adapter \
-            package/luci-app-uugamebooster-x86/root/usr/libexec/uu-route.sh \
-            package/luci-app-uugamebooster-x86/root/usr/sbin/uu-identity-autopatch
-          echo "CONFIG_PACKAGE_luci-app-uugamebooster-x86=m" >> .config
-          make defconfig
-          make package/luci-app-uugamebooster-x86/compile V=s -j"$(nproc)"
-          ls -l bin/packages/x86_64/base/luci-app-uugamebooster-x86_*.ipk
-          cp bin/packages/x86_64/base/luci-app-uugamebooster-x86_*.ipk "$RUNNER_TEMP/"
-
-      - name: Publish latest ipk to package branch
+      - name: Download ipk from release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ipk="$(ls "$RUNNER_TEMP"/luci-app-uugamebooster-x86_*.ipk | head -n1)"
-          name="$(basename "$ipk")"
-          rm -rf "$RUNNER_TEMP/pkg-branch"
-          mkdir -p "$RUNNER_TEMP/pkg-branch"
-          cd "$RUNNER_TEMP/pkg-branch"
+          mkdir -p "$RUNNER_TEMP/pkg"
+          if [ "${{ github.event_name }}" = "release" ]; then
+            tag="${{ github.event.release.tag_name }}"
+          else
+            tag="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+              | jq -r '[.[] | select(.draft == false)][0].tag_name // empty')"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No published release found"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "Selected release: $tag"
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" \
+            -o "$RUNNER_TEMP/release.json"
+          mapfile -t assets < <(jq -r '.assets[] | select(.name | endswith(".ipk")) | "\(.name)\t\(.browser_download_url)"' "$RUNNER_TEMP/release.json")
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "Release $tag has no .ipk asset"
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            name="${asset%%$'\t'*}"
+            url="${asset#*$'\t'}"
+            echo "Downloading $name"
+            curl -fsSL "$url" -o "$RUNNER_TEMP/pkg/$name"
+          done
+          ls -l "$RUNNER_TEMP/pkg"
+          sha256sum "$RUNNER_TEMP/pkg"/*.ipk
+
+      - name: Update package branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/branch"
+          mkdir -p "$RUNNER_TEMP/branch"
+          cd "$RUNNER_TEMP/branch"
           git init -q
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -q -b package
-          cp "$ipk" .
-          git add "$name"
-          git commit -q -m "Update $name"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:package
+          cp "$RUNNER_TEMP"/pkg/*.ipk .
+          git add ./*.ipk
+          git commit -q -m "Sync release ${RELEASE_TAG} package"
+          git push --force \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:package
