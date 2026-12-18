@@ -62,15 +62,14 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/branch"
-          mkdir -p "$RUNNER_TEMP/branch"
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RUNNER_TEMP/branch"
           cd "$RUNNER_TEMP/branch"
-          git init -q --object-format=sha1
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -b package
+          git checkout -q --orphan package
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp "$RUNNER_TEMP"/pkg/*.ipk .
           git add ./*.ipk
           git commit -q -m "Sync release ${RELEASE_TAG} package"
-          git push --force \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            HEAD:package
+          git push --force origin HEAD:package
