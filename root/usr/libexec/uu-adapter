@@ -1,6 +1,6 @@
 #!/bin/sh
 # UU x86 adapter status / auto-patch official update helper with rollback.
-UU="/opt/uu-official"
+UU="/usr/share/uuplugin-x86"
 BACKUP_ROOT="$UU/backups"
 AUTOPATCH="/usr/sbin/uu-identity-autopatch"
 PAYLOAD="/usr/libexec/uu-identity-payload.bin"
@@ -51,7 +51,7 @@ backup_created() {
 verify_running() {
     local want="$1" i=0 pid exe
     while [ "$i" -lt 15 ]; do
-        for pid in $(pgrep -f '^/opt/uu-official/uuplugin' 2>/dev/null); do
+        for pid in $(pgrep -f '^/usr/share/uuplugin-x86/uuplugin' 2>/dev/null); do
             exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
             case "$exe" in
                 */"$want") return 0 ;;
@@ -101,7 +101,7 @@ cmd_status() {
     local runtime_exists=0
     [ -x "$expected" ] && runtime_exists=1
     [ -f "$expected" ] && runtime_sha="$(sha256sum "$expected" 2>/dev/null | awk '{print $1}')"
-    pid="$(pgrep -f '^/opt/uu-official/uuplugin' 2>/dev/null | head -1)"
+    pid="$(pgrep -f '^/usr/share/uuplugin-x86/uuplugin' 2>/dev/null | head -1)"
     exe=""
     [ -n "$pid" ] && exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
     if [ "$profile" = "openwrt" ]; then
