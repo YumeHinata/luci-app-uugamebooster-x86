@@ -89,32 +89,20 @@ install_one() {
     if [ "$kind" = "nft" ]; then
         if ! nft -a list chain inet fw4 mangle_prerouting 2>/dev/null | grep -q "$tag"; then
             nft insert rule inet fw4 mangle_prerouting \
-                ip saddr "$ip" ip daddr @"$GAME_SET" udp dport 1025-65535 \
+                ip saddr "$ip" ip daddr @"$GAME_SET" udp dport != 53 \
                 counter accept comment "$tag" && log "insert mangle(UDP) $tag"
         fi
-        if ! nft -a list chain inet fw4 dstnat 2>/dev/null | grep "$tag" | grep -q 'tcp dport 443'; then
+        if ! nft -a list chain inet fw4 dstnat 2>/dev/null | grep -q "$tag"; then
             if nft list set inet fw4 "$GAME_SET" >/dev/null 2>&1; then
                 if clash_tun_ok; then
                     nft insert rule inet fw4 dstnat \
-                        ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport 443 \
-                        counter meta mark set $CLASH_MARK accept comment "$tag" && log "insert dstnat(TCP443,mark) $tag"
+                        ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport != 53 \
+                        counter meta mark set $CLASH_MARK accept comment "$tag" && log "insert dstnat(TCP,mark) $tag"
                 else
                     nft insert rule inet fw4 dstnat \
-                        ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport 443 \
-                        counter accept comment "$tag" && log "insert dstnat(TCP443,plain) $tag"
+                        ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport != 53 \
+                        counter accept comment "$tag" && log "insert dstnat(TCP,plain) $tag"
                 fi
-            fi
-        fi
-        if ! nft -a list chain inet fw4 dstnat 2>/dev/null | grep "$tag" | grep -q 'tcp dport 1025-65535'; then
-            if clash_tun_ok; then
-                nft insert rule inet fw4 dstnat \
-                    ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport 1025-65535 \
-                    counter meta mark set $CLASH_MARK accept comment "$tag" && \
-                    log "insert dstnat(TCP,mark) $tag"
-            else
-                nft insert rule inet fw4 dstnat \
-                    ip saddr "$ip" ip daddr @"$GAME_SET" tcp dport 1025-65535 \
-                    counter accept comment "$tag" && log "insert dstnat(TCP,plain) $tag"
             fi
         fi
     elif [ "$kind" = "iptables" ]; then
