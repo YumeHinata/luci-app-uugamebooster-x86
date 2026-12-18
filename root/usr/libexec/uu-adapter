@@ -199,9 +199,18 @@ create_backup() {
     return 0
 }
 cmd_apply_update() {
-    local cur profile
+    local cur profile plugin_type
     cur="$(get_cur_version)"
     profile="$(get_u profile)"; [ -z "$profile" ] && profile="h3c"
+    plugin_type="$(get_u plugin_type)"
+    if [ -z "$plugin_type" ]; then
+        case "$profile" in
+            h3c) plugin_type="h3c-nx30pro" ;;
+            360) plugin_type="360-v6" ;;
+            jd) plugin_type="jd-hr06" ;;
+            *) plugin_type="$profile" ;;
+        esac
+    fi
     if ! fetch_latest; then printf '{"ok":false,"error":"fetch_failed","message":"无法获取官方更新信息"}\n'; return 0; fi
     if [ -n "$cur" ] && ! ver_gt "$FETCH_VERSION" "$cur"; then printf '{"ok":false,"error":"already_latest","message":"当前已是最新版本 %s"}\n' "$(jesc "$cur")"; return 0; fi
     local tmp="/tmp/uu_update"
@@ -221,7 +230,7 @@ cmd_apply_update() {
         if [ ! -f "$AUTOPATCH" ] || [ ! -f "$PAYLOAD" ]; then
             printf '{"ok":false,"error":"autopatch_missing","message":"缺少自动补丁组件，未替换当前运行版本"}\n'; return 0
         fi
-        if ! perl "$AUTOPATCH" "$tmp/uuplugin" "$PAYLOAD" "$id_new" "$meta_new" >"$tmp/autopatch.log" 2>&1; then
+        if ! perl "$AUTOPATCH" --type "$profile" --plugin-type "$plugin_type" "$tmp/uuplugin" "$PAYLOAD" "$id_new" "$meta_new" >"$tmp/autopatch.log" 2>&1; then
             local amsg; amsg="$(tail -1 "$tmp/autopatch.log" 2>/dev/null | tr -d '\r\n')"
             printf '{"ok":false,"error":"patch_failed","message":"自动补丁生成失败：%s；未替换当前运行版本"}\n' "$(jesc "$amsg")"
             return 0

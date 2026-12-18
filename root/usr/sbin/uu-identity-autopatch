@@ -1,11 +1,24 @@
 #!/usr/bin/perl
 # Auto-detect and build an identity-patched x86 uuplugin runtime from an official binary.
-# Usage: uu-identity-autopatch <official> <payload.bin> <out> <meta>
+# Usage: uu-identity-autopatch [--type TYPE] [--plugin-type PLUGIN_TYPE] <official> <payload.bin> <out> <meta>
 use strict;
 use warnings;
 
-my ($official, $payload_path, $out, $meta) = @ARGV;
-die "usage: $0 <official> <payload.bin> <out> <meta>\n" unless $official && $payload_path && $out && $meta;
+my $short_type = 'h3c';
+my $plugin_type = 'h3c-nx30pro';
+my @pos;
+while (@ARGV) {
+    my $a = shift @ARGV;
+    if ($a eq '--type') { $short_type = shift @ARGV; }
+    elsif ($a =~ /^--type=(.*)$/) { $short_type = $1; }
+    elsif ($a eq '--plugin-type') { $plugin_type = shift @ARGV; }
+    elsif ($a =~ /^--plugin-type=(.*)$/) { $plugin_type = $1; }
+    else { push @pos, $a; }
+}
+die "usage: $0 [--type TYPE] [--plugin-type PLUGIN_TYPE] <official> <payload.bin> <out> <meta>\n" unless @pos == 4;
+my ($official, $payload_path, $out, $meta) = @pos;
+die "invalid type (need 1..15 chars [A-Za-z0-9_.-])\n" unless defined $short_type && $short_type =~ /\A[A-Za-z0-9_.-]{1,15}\z/;
+die "invalid plugin_type (need 1..14 chars [A-Za-z0-9_.-])\n" unless defined $plugin_type && $plugin_type =~ /\A[A-Za-z0-9_.-]{1,14}\z/;
 
 sub slurp {
     my ($p) = @_;
@@ -86,8 +99,6 @@ my $pat_router = "\x53\xba" . pack('V', $va_open + 7) . "\x48\x89\xfb\xbe" . pac
 my @rout = find_all($data, $pat_router);
 die "router pattern matched " . scalar(@rout) . " times\n" unless @rout == 1;
 my $rout_off = $rout[0];
-substr($data, $rout_off + 2, 4) = pack('V', $va_pt + 3);
-substr($data, $rout_off + 10, 4) = pack('V', $va_pt);
 
 # Model cache global address from model getter near OpenWrt literal refs.
 my @model_refs = find_all($data, pack('V', $va_model));
@@ -106,7 +117,8 @@ for my $p (@model_refs) {
 }
 die "model cache address not found\n" unless $model_cache;
 
-# Explicit plugin_type length 14 -> 11 near references to plugin_type literal.
+# Explicit plugin_type length near references to plugin_type literal.
+my $pt_len = length($plugin_type);
 my @len_patches;
 for my $p (find_all($data, pack('V', $va_pt))) {
     my $lo = $p - 12; $lo = 0 if $lo < 0;
@@ -121,14 +133,14 @@ for my $p (find_all($data, pack('V', $va_pt))) {
                 my $b2 = ord(substr($data, $pre - 1, 1));
                 $ok = ($b2 == 0x41 && $b >= 0xb8 && $b <= 0xbf);
             }
-            if ($ok) { substr($data, $lo + $j, 1) = "\x0b"; push @len_patches, $lo + $j; }
+            if ($ok) { substr($data, $lo + $j, 1) = chr($pt_len); push @len_patches, $lo + $j; }
         }
     }
 }
 die "plugin_type length patch sites: " . scalar(@len_patches) . "\n" unless @len_patches >= 1;
 
-# Patch literal plugin_type to h3c-nx30pro (padded to original 15-byte slot).
-my $new_lit = "h3c-nx30pro\0\0\0\0";
+# Patch literal plugin_type (validated <=14) padded to the original 15-byte slot.
+my $new_lit = $plugin_type . ("\0" x (15 - $pt_len));
 die "literal size mismatch\n" unless length($new_lit) == 15;
 substr($data, $lit_pt_off, 15) = $new_lit;
 
@@ -160,9 +172,14 @@ $payload .= "\0" x ($pl_aligned - length($payload));
 my $rel_back = ($hook_va + 12) - ($tramp_va + 12 + 5);
 die "trampoline jump out of range\n" unless $rel_back >= -0x80000000 && $rel_back <= 0x7fffffff;
 my $tramp = $pro . "\xe9" . pack('l<', $rel_back);
-my $blob = $payload . $tramp;
+my $type_va = $tramp_va + length($tramp);
+my $type_end_va = $type_va + length($short_type);
+die "type literal VA out of 32-bit range\n" if $type_va > 0xffffffff || $type_end_va > 0xffffffff;
+my $blob = $payload . $tramp . $short_type . "\0";
 my $rel_hook = $entry_va - ($hook_va + 5);
 die "hook jump out of range\n" unless $rel_hook >= -0x80000000 && $rel_hook <= 0x7fffffff;
+substr($data, $rout_off + 2, 4) = pack('V', $type_end_va);
+substr($data, $rout_off + 10, 4) = pack('V', $type_va);
 substr($data, $hook_off, 12) = "\xe9" . pack('l<', $rel_hook) . ("\x90" x 7);
 $data .= $blob;
 my $new_filesz = $new_off + length($blob) - $rw->{offset};
@@ -174,8 +191,9 @@ wr_file($out, $data);
 chmod 0755, $out;
 my $runtime_sha = sha256_file($out);
 open my $mf, '>:raw', $meta or die "write $meta: $!\n";
-printf $mf "MODEL_CACHE=0x%x\nHOOK_VA=0x%x\nLITERAL_PLUGIN=0x%x\nLENGTH_PATCHES=%d\nOFFICIAL_SHA=%s\nRUNTIME_SHA=%s\n",
-    $model_cache, $hook_va, $va_pt, scalar(@len_patches), $official_sha, $runtime_sha;
+printf $mf "MODEL_CACHE=0x%x\nHOOK_VA=0x%x\nLITERAL_PLUGIN=0x%x\nTYPE_VA=0x%x\nLENGTH_PATCHES=%d\nTYPE=%s\nPLUGIN_TYPE=%s\nOFFICIAL_SHA=%s\nRUNTIME_SHA=%s\n",
+    $model_cache, $hook_va, $va_pt, $type_va, scalar(@len_patches), $short_type, $plugin_type, $official_sha, $runtime_sha;
 close $mf;
 print "patched $out hook=0x" . sprintf('%x', $hook_va) . " model_cache=0x" . sprintf('%x', $model_cache) .
-      " len_patches=" . scalar(@len_patches) . " blob=0x" . sprintf('%x', $new_va) . "\n";
+      " type=$short_type plugin_type=$plugin_type len_patches=" . scalar(@len_patches) .
+      " blob=0x" . sprintf('%x', $new_va) . " type_va=0x" . sprintf('%x', $type_va) . "\n";

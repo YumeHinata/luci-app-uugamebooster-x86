@@ -96,6 +96,54 @@ ensure_uu_firewall() {
 	fi
 }
 
+default_plugin_type() {
+	case "$1" in
+		h3c) echo "h3c-nx30pro" ;;
+		360) echo "360-v6" ;;
+		jd) echo "jd-hr06" ;;
+		*) echo "$1" ;;
+	esac
+}
+
+identity_runtime_stale() {
+	local typ="$1" ptyp="$2" meta="/usr/share/uuplugin-x86/uu-identity.meta"
+	[ -x /usr/share/uuplugin-x86/uuplugin.identity ] || return 0
+	[ -f "$meta" ] || return 0
+	[ "$(awk -F= '/^TYPE=/{print $2; exit}' "$meta" 2>/dev/null)" = "$typ" ] || return 0
+	[ "$(awk -F= '/^PLUGIN_TYPE=/{print $2; exit}' "$meta" 2>/dev/null)" = "$ptyp" ] || return 0
+	return 1
+}
+
+ensure_identity_runtime() {
+	local typ="$1" ptyp="$2"
+	local dir="/usr/share/uuplugin-x86"
+	local orig="$dir/uuplugin.orig"
+	local meta="$dir/uu-identity.meta"
+	local ident="$dir/uuplugin.identity"
+	identity_runtime_stale "$typ" "$ptyp" || return 0
+	if [ ! -x "$orig" ]; then
+		if [ -x "$ident" ]; then
+			echo "uuplugin: $orig is missing; cannot regenerate identity patch for $typ/$ptyp" >&2
+			return 1
+		fi
+		return 0
+	fi
+	if [ ! -f /usr/sbin/uu-identity-autopatch ] || [ ! -f /usr/libexec/uu-identity-payload.bin ]; then
+		echo "uuplugin: identity autopatch components are missing" >&2
+		return 1
+	fi
+	local tout="$dir/uuplugin.identity.new.$$" tmeta="$dir/uu-identity.meta.new.$$"
+	if ! perl /usr/sbin/uu-identity-autopatch --type "$typ" --plugin-type "$ptyp" "$orig" /usr/libexec/uu-identity-payload.bin "$tout" "$tmeta" >/tmp/uu_identity_autopatch.log 2>&1; then
+		rm -f "$tout" "$tmeta"
+		echo "uuplugin: identity patch failed for type=$typ plugin_type=$ptyp: $(tail -1 /tmp/uu_identity_autopatch.log 2>/dev/null)" >&2
+		return 1
+	fi
+	chmod 0755 "$tout"
+	mv -f "$tout" "$ident" || { rm -f "$tout" "$tmeta"; return 1; }
+	mv -f "$tmeta" "$meta" || return 1
+	return 0
+}
+
 start_service() {
 	config_load "$CONF"
 
@@ -118,20 +166,28 @@ start_service() {
 		if [ "$profile" = "openwrt" ]; then model="OpenWrt"; else model="NX30Pro"; fi
 	fi
 	mkdir -p /var/tmp/uu-native
+	local entry_vendor="h3c" entry_model="h3c-nx30pro"
 	if [ "$profile" = "openwrt" ]; then
 		PROG="/usr/share/uuplugin-x86/uuplugin.orig"
 		printf "enabled=0\n" > /tmp/uu_identity.conf
 	else
 		PROG="/usr/share/uuplugin-x86/uuplugin.identity"
-		local ident_type ident_model ident_hostname model_cache
+		local ident_type ident_model ident_hostname ident_plugin_type model_cache
 		ident_type="$profile"
 		ident_model="$model"
+		ident_plugin_type="$(uci -q get uuplugin.@uuplugin[0].plugin_type)"
+		[ -z "$ident_plugin_type" ] && ident_plugin_type="$(default_plugin_type "$ident_type")"
 		case "$profile" in
 			h3c) ident_hostname="h3c_$model" ;;
 			huawei) ident_hostname="huawei_$model" ;;
 			360) ident_hostname="360_$model" ;;
 			*) ident_hostname="${profile}_${model}" ;;
 		esac
+		if ! ensure_identity_runtime "$ident_type" "$ident_plugin_type"; then
+			return 1
+		fi
+		entry_vendor="$ident_type"
+		entry_model="$ident_plugin_type"
 		model_cache="0xb7cf40"
 		if [ -f /usr/share/uuplugin-x86/uu-identity.meta ]; then
 			model_cache="$(awk -F= '/^MODEL_CACHE=/{print $2; exit}' /usr/share/uuplugin-x86/uu-identity.meta 2>/dev/null)"
@@ -192,8 +248,8 @@ IDEOF
 	cat > /var/tmp/uu-native/entry.sh << ENTRYEOF
 #!/bin/sh
 export DEVICE_TYPE=router
-export UU_VENDOR=h3c
-export UU_MODEL=h3c-nx30pro
+export UU_VENDOR="$entry_vendor"
+export UU_MODEL="$entry_model"
 export UU_PLUGIN_VESION=v14.4.20
 export UU_FIRMWARE_VERSION=1.0.0
 export UU_LAN_IP="$lan_ip"

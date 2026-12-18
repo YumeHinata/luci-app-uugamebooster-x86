@@ -11,7 +11,7 @@ LUCI_DEPENDS:=+kmod-tun +luci-compat +libstdcpp6 +kmod-ipt-nat +curl +perl +ca-b
 LUCI_PKGARCH:=x86_64
 
 PKG_NAME:=luci-app-uugamebooster-x86
-PKG_VERSION:=1.0.0
+PKG_VERSION:=1.0.1
 PKG_LICENSE:=Apache-2.0
 
 define Package/$(PKG_NAME)/conffiles
@@ -59,8 +59,7 @@ pkill -f '^/usr/share/uuplugin-x86/uuplugin' 2>/dev/null || true
 pkill -f '^/bin/sh /usr/libexec/uu-route.sh watch' 2>/dev/null || true
 rm -rf /usr/share/uuplugin-x86 /usr/sbin/uu /tmp/uu /var/tmp/uu-native
 rm -f /etc/config/uuplugin /etc/config/uuplugin-opkg
-rm -f /tmp/uu_identity.conf /tmp/uu_identity_verify.log /tmp/uu_identity_verify.enable \
-	/tmp/uu_route.log /tmp/uu_route.log.old /tmp/uu_route.mon /tmp/uu_route.mon.pid \
+rm -f /tmp/uu_identity.conf /tmp/uu_identity_verify.log /tmp/uu_identity_verify.enable /tmp/uu_identity_autopatch.log /tmp/uu_route.log /tmp/uu_route.log.old /tmp/uu_route.mon /tmp/uu_route.mon.pid \
 	/tmp/uu_route.pid /tmp/uu_route_game.sha /tmp/uu_update_check.conf /tmp/uu_start.out \
 	/tmp/.uu.v6_neigh
 rm -rf /tmp/uu_update
