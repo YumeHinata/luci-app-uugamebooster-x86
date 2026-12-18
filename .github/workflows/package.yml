@@ -16,8 +16,10 @@ jobs:
   build-package:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" "$RUNNER_TEMP/source"
 
       - name: Download OpenWrt SDK
         run: |
@@ -42,7 +44,7 @@ jobs:
           set -euo pipefail
           cd "$SDK_DIR"
           mkdir -p package/luci-app-uugamebooster-x86
-          rsync -a --exclude '.git' "$GITHUB_WORKSPACE"/ package/luci-app-uugamebooster-x86/
+          rsync -a --exclude '.git' "$RUNNER_TEMP/source"/ package/luci-app-uugamebooster-x86/
           chmod 0755 \
             package/luci-app-uugamebooster-x86/root/etc/init.d/uuplugin \
             package/luci-app-uugamebooster-x86/root/etc/uci-defaults/45_luci-uuplugin \
