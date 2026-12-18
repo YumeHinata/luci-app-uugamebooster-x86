@@ -87,8 +87,10 @@ function uuRenderStatus(d) {
 	uuSetText('uu_adapter_runtime', (d.expected_runtime || '-') + (d.runtime_exists ? '  [存在]' : '  [缺失]'));
 	var pe = document.getElementById('uu_adapter_patch');
 	if (pe) {
-		pe.textContent = (d.patch_ok ? '成功：' : '异常：') + (d.patch_message || d.patch_state || '-');
-		pe.style.color = d.patch_ok ? 'green' : 'red';
+		var patchState = d.patch_state || '';
+		var patchPrefix = d.patch_ok ? '成功：' : ((patchState === 'missing') ? '未就绪：' : ((patchState === 'disabled') ? '待启用：' : '异常：'));
+		pe.textContent = patchPrefix + (d.patch_message || patchState || '-');
+		pe.style.color = d.patch_ok ? 'green' : ((patchState === 'missing' || patchState === 'disabled') ? 'orange' : 'red');
 		pe.style.fontWeight = 'bold';
 	}
 	uuSetText('uu_adapter_latest', d.latest_version || '尚未检查');
@@ -96,7 +98,7 @@ function uuRenderStatus(d) {
 	var btn = document.getElementById('uu_apply_update_btn');
 	if (d.latest_version) {
 		if (d.update_available) {
-			ue.textContent = '发现官方新版本 ' + d.latest_version + '（当前 ' + (d.current_version || '?') + '），可点击“下载并自动生成补丁更新”';
+			ue.textContent = '发现官方新版本 ' + d.latest_version + '（当前 ' + (d.current_version || '未安装') + '），可点击“下载并自动生成补丁更新”';
 			ue.style.color = 'orange';
 			if (btn) btn.style.display = '';
 		} else {
@@ -170,7 +172,7 @@ function uuCheckUpdate() {
 	uuGetJson(uuCheckUpdateUrl, function(st, d) {
 		if (d && d.ok) {
 			if (d.update_available)
-				uuMsg('检查完成：发现官方新版本 ' + d.latest_version + '（当前 ' + d.current_version + '）');
+				uuMsg('检查完成：发现官方新版本 ' + d.latest_version + '（当前 ' + (d.current_version || '未安装') + '）');
 			else
 				uuMsg('检查完成：当前已是最新版本（' + (d.current_version || d.latest_version || '-') + '）');
 			uuLoadStatus();
@@ -180,7 +182,7 @@ function uuCheckUpdate() {
 	});
 }
 function uuApplyUpdate() {
-	if (!confirm('确认下载官方最新版本、自动检测并生成全新身份补丁后更新？\n更新前会自动备份当前官方原版和补丁，服务会短暂重启；若新版本启动验证失败会自动回滚。')) return;
+	if (!confirm('确认下载官方最新版本、自动检测并生成全新身份补丁后更新？\n更新前会自动备份当前官方原版和补丁；如已启用服务会短暂重启，新版本启动验证失败会自动回滚。')) return;
 	uuMsg('正在下载并校验官方更新包，自动生成身份补丁...');
 	uuGetJson(uuApplyUpdateUrl, function(st, d) {
 		if (d && d.ok) {

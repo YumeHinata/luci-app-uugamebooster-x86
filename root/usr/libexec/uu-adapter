@@ -21,6 +21,11 @@ get_cur_version() {
 ver_gt() {
     awk -v a="${1#v}" -v b="${2#v}" 'BEGIN{n=split(a,x,".");m=split(b,y,".");k=(n>m?n:m);for(i=1;i<=k;i++){if((x[i]+0)>(y[i]+0))exit 0;if((x[i]+0)<(y[i]+0))exit 1}exit 1}'
 }
+newer_than_installed() {
+    [ -n "$1" ] || return 1
+    [ -z "$2" ] && return 0
+    ver_gt "$1" "$2"
+}
 fetch_latest() {
     local resp url md5 bak latest
     resp="$(curl -fsSL --max-time 15 -H 'Accept: text/plain' 'https://router.uu.163.com/api/plugin?type=openwrt-x86_64' 2>/dev/null)" || return 1
@@ -105,14 +110,17 @@ cmd_status() {
     exe=""
     [ -n "$pid" ] && exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
     if [ "$profile" = "openwrt" ]; then
-        if [ "$runtime_exists" = "1" ]; then patch_ok=1; patch_state="stock"; patch_msg="OpenWrt 通用原版（未启用身份补丁）"; else patch_state="missing"; patch_msg="官方原版 uuplugin.orig 不存在"; fi
+        if [ "$runtime_exists" = "1" ]; then patch_ok=1; patch_state="stock"; patch_msg="OpenWrt 通用原版（未启用身份补丁）"; else patch_state="missing"; patch_msg="官方原版 uuplugin.orig 尚未下载，请点击“检查官方更新”下载"; fi
     else
-        if [ -z "$sha" ]; then patch_state="missing"; patch_msg="官方原版 uuplugin.orig 不存在"
+        if [ -z "$sha" ]; then patch_state="missing"; patch_msg="官方原版 uuplugin.orig 尚未下载，请点击“检查官方更新”下载并生成身份补丁"
         elif [ "$runtime_exists" != "1" ]; then patch_state="missing"; patch_msg="身份运行副本 uuplugin.identity 不存在，请重新生成身份补丁"
         elif [ -z "$meta_off" ] || [ -z "$meta_run" ]; then patch_state="meta_missing"; patch_msg="缺少自动补丁元数据 uu-identity.meta，请重新生成身份补丁"
         elif [ "$meta_off" != "$sha" ]; then patch_state="stale"; patch_msg="当前官方原版与身份补丁元数据不匹配，需要重新生成补丁"
         elif [ -z "$runtime_sha" ] || [ "$runtime_sha" != "$meta_run" ]; then patch_state="mismatch"; patch_msg="身份运行副本哈希与补丁元数据不匹配，可能补丁已损坏"
-        elif [ -z "$pid" ]; then patch_state="stopped"; patch_msg="身份补丁已就绪但服务未运行"
+        elif [ -z "$pid" ]; then
+            if [ "$(get_u enabled)" = "1" ]; then patch_state="stopped"; patch_msg="身份补丁已就绪但服务未运行"
+            else patch_state="disabled"; patch_msg="身份补丁已就绪，启用服务后生效"
+            fi
         elif [ "$(basename "$exe")" != "$expected_name" ]; then patch_state="not_running"; patch_msg="服务当前未运行在身份补丁副本上（运行于 $(basename "$exe")）"
         else patch_ok=1; patch_state="ok"; patch_msg="身份补丁已自动生成并正在运行"
         fi
@@ -131,7 +139,7 @@ cmd_status() {
         umd5="$(awk -F= '/^md5=/{print $2; exit}' "$CACHE")"
         uurl="$(awk -F= '/^url=/{sub(/^[^=]*=/,""); print; exit}' "$CACHE")"
         checked="$(awk -F= '/^checked=/{print $2; exit}' "$CACHE")"
-        if [ -n "$latest" ] && [ -n "$cur" ] && ver_gt "$latest" "$cur"; then uavail=1; fi
+        if [ -n "$latest" ] && newer_than_installed "$latest" "$cur"; then uavail=1; fi
     fi
     local oc_cfg oc_run=0 oc_env="none" oc_tun=0 oc_devs oc_dev_count=0 oc_rules=0 oc_log=""
     oc_cfg="$(get_u openclash_rule)"; [ "$oc_cfg" = "1" ] || oc_cfg=0
@@ -160,7 +168,7 @@ cmd_check_update() {
         return 0
     fi
     local uavail=0
-    if [ -n "$cur" ] && ver_gt "$FETCH_VERSION" "$cur"; then uavail=1; fi
+    if newer_than_installed "$FETCH_VERSION" "$cur"; then uavail=1; fi
     local ts; ts="$(date +%s)"
     {
         printf 'latest=%s\n' "$FETCH_VERSION"
@@ -207,6 +215,7 @@ cmd_apply_update() {
         printf '{"ok":false,"error":"bad_binary","message":"官方包内的 uuplugin 不是有效 ELF 文件"}\n'; return 0
     fi
     local newsha; newsha="$(sha256sum "$tmp/uuplugin" | awk '{print $1}')"
+    mkdir -p "$UU" || { printf '{"ok":false,"error":"mkdir_failed","message":"无法创建运行时目录"}\n'; return 0; }
     local id_new="$tmp/uuplugin.identity.new" meta_new="$tmp/uu-identity.meta.new"
     if [ "$profile" != "openwrt" ]; then
         if [ ! -f "$AUTOPATCH" ] || [ ! -f "$PAYLOAD" ]; then
@@ -255,24 +264,34 @@ cmd_apply_update() {
     if [ -f "$tmp/xuplugin-guardian" ]; then
         cp "$tmp/xuplugin-guardian" "$UU/xuplugin-guardian.new.$$" && chmod 0755 "$UU/xuplugin-guardian.new.$$" && mv -f "$UU/xuplugin-guardian.new.$$" "$UU/xuplugin-guardian"
     fi
-    /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
     local want="uuplugin.identity"; [ "$profile" = "openwrt" ] && want="uuplugin.orig"
-    local verify_ok=0
-    if verify_running "$want"; then
-        local gotnew; gotnew="$(get_cur_version)"
-        if [ -z "$gotnew" ] || [ "$gotnew" = "$FETCH_VERSION" ]; then verify_ok=1; fi
-    fi
-    if [ "$verify_ok" != "1" ]; then
-        restore_from_dir "$bdir"
+    local verify_ok=0 verify_skipped=0
+    if [ "$(get_u enabled)" = "1" ]; then
         /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
-        local rb=0
-        verify_running "$want" && rb=1
-        printf '{"ok":false,"error":"verify_failed","rolled_back":%s,"backup":"%s","message":"新版本启动验证失败，已%s更新前版本；备份保留于 %s"}\n' "$([ "$rb" = "1" ] && echo true || echo false)" "$(jesc "$bdir")" "$([ "$rb" = "1" ] && echo '恢复' || echo '尝试恢复')" "$(jesc "$bdir")"
-        return 0
+        if verify_running "$want"; then
+            local gotnew; gotnew="$(get_cur_version)"
+            if [ -z "$gotnew" ] || [ "$gotnew" = "$FETCH_VERSION" ]; then verify_ok=1; fi
+        fi
+        if [ "$verify_ok" != "1" ]; then
+            restore_from_dir "$bdir"
+            /etc/init.d/uuplugin restart >/tmp/uu_start.out 2>&1
+            local rb=0
+            verify_running "$want" && rb=1
+            printf '{"ok":false,"error":"verify_failed","rolled_back":%s,"backup":"%s","message":"新版本启动验证失败，已%s更新前版本；备份保留于 %s"}\n' \
+                "$([ "$rb" = "1" ] && echo true || echo false)" "$(jesc "$bdir")" "$([ "$rb" = "1" ] && echo '恢复' || echo '尝试恢复')" "$(jesc "$bdir")"
+            return 0
+        fi
+    else
+        verify_skipped=1
     fi
     rm -rf /tmp/uu_update
-    printf '{"ok":true,"new_version":"%s","new_sha":"%s","backup":"%s","backup_version":"%s","message":"已更新到 %s，身份补丁已自动生成并通过启动验证；确认无误后可删除备份"}\n' \
-        "$(jesc "$FETCH_VERSION")" "$(jesc "$newsha")" "$(jesc "$bdir")" "$(jesc "$cur")" "$(jesc "$FETCH_VERSION")"
+    if [ "$verify_skipped" = "1" ]; then
+        printf '{"ok":true,"new_version":"%s","new_sha":"%s","backup":"%s","backup_version":"%s","message":"已下载并生成身份补丁 %s；服务未启用，启用并保存后生效"}\n' \
+            "$(jesc "$FETCH_VERSION")" "$(jesc "$newsha")" "$(jesc "$bdir")" "$(jesc "$cur")" "$(jesc "$FETCH_VERSION")"
+    else
+        printf '{"ok":true,"new_version":"%s","new_sha":"%s","backup":"%s","backup_version":"%s","message":"已更新到 %s，身份补丁已自动生成并通过启动验证；确认无误后可删除备份"}\n' \
+            "$(jesc "$FETCH_VERSION")" "$(jesc "$newsha")" "$(jesc "$bdir")" "$(jesc "$cur")" "$(jesc "$FETCH_VERSION")"
+    fi
 }
 cmd_rollback() {
     local bdir

@@ -16,7 +16,7 @@ end
 
 function act_status()
 	local e = {}
-	e.running = luci.sys.call("pgrep -f uuplugin >/dev/null") == 0
+	e.running = luci.sys.call("pgrep -f '^/usr/share/uuplugin-x86/uuplugin' >/dev/null 2>&1") == 0
 	luci.http.prepare_content("application/json")
 	luci.http.write_json(e)
 end

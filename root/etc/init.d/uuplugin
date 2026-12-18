@@ -168,7 +168,7 @@ IDEOF
 	mkdir -p /var/tmp/uu-native
 	rm -f "$NATIVE_PIDFILE"
 	if [ ! -x "$PROG" ]; then
-		echo "uuplugin: $PROG is missing or not executable; reinstall the package" >&2
+		echo "uuplugin: $PROG is missing or not executable; download the official plugin in LuCI first" >&2
 		return 1
 	fi
 	if [ ! -e "$UU_CONF" ]; then
