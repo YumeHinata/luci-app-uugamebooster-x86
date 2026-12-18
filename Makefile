@@ -20,10 +20,6 @@ endef
 
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
-if [ -d /opt/uu-official ] && [ ! -d /usr/share/uuplugin-x86 ]; then
-	mkdir -p /usr/share
-	mv /opt/uu-official /usr/share/uuplugin-x86
-fi
 chmod 0755 /etc/init.d/uuplugin \
 	/usr/libexec/uu-adapter \
 	/usr/libexec/uu-route.sh \
@@ -48,7 +44,6 @@ define Package/$(PKG_NAME)/prerm
 if [ -z "$${IPKG_INSTROOT}" ]; then
 	[ -x /etc/init.d/uuplugin ] && /etc/init.d/uuplugin stop >/dev/null 2>&1 || true
 	pkill -f '^/usr/share/uuplugin-x86/uuplugin' 2>/dev/null || true
-	pkill -f '^/opt/uu-official/uuplugin' 2>/dev/null || true
 	pkill -f '^/bin/sh /usr/libexec/uu-route.sh watch' 2>/dev/null || true
 fi
 endef
@@ -61,15 +56,14 @@ case "$$1" in
 esac
 /etc/init.d/uuplugin stop >/dev/null 2>&1 || true
 pkill -f '^/usr/share/uuplugin-x86/uuplugin' 2>/dev/null || true
-pkill -f '^/opt/uu-official/uuplugin' 2>/dev/null || true
 pkill -f '^/bin/sh /usr/libexec/uu-route.sh watch' 2>/dev/null || true
-rm -rf /usr/share/uuplugin-x86 /opt/uu-official /usr/sbin/uu /tmp/uu /var/tmp/uu-native /usr/share/uuplugin
-rm -f /etc/config/uuplugin /etc/config/uuplugin-opkg /etc/config/uugamebooster /etc/init.d/uuplugin.cleanroom.bak
+rm -rf /usr/share/uuplugin-x86 /usr/sbin/uu /tmp/uu /var/tmp/uu-native
+rm -f /etc/config/uuplugin /etc/config/uuplugin-opkg
 rm -f /tmp/uu_identity.conf /tmp/uu_identity_verify.log /tmp/uu_identity_verify.enable \
 	/tmp/uu_route.log /tmp/uu_route.log.old /tmp/uu_route.mon /tmp/uu_route.mon.pid \
 	/tmp/uu_route.pid /tmp/uu_route_game.sha /tmp/uu_update_check.conf /tmp/uu_start.out \
 	/tmp/.uu.v6_neigh
-rm -rf /tmp/uu_update /tmp/uuplugin-x86
+rm -rf /tmp/uu_update
 if uci -q get firewall.uu_zone >/dev/null 2>&1 || uci -q get firewall.lan_to_uu >/dev/null 2>&1; then
 	uci -q delete firewall.uu_zone
 	uci -q delete firewall.lan_to_uu
@@ -80,9 +74,7 @@ for c in input_UU output_UU forward_UU helper_UU accept_from_UU accept_to_UU; do
 	nft delete chain inet fw4 "$$c" 2>/dev/null || true
 done
 uci -q delete 'ucitrack.@uuplugin[0]' 2>/dev/null || true
-uci -q delete 'ucitrack.@uugamebooster[0]' 2>/dev/null || true
 uci commit ucitrack 2>/dev/null || true
-rm -f /etc/istore/uci-defaults_bak/45_luci-uuplugin /etc/istore/uci-defaults_bak/luci-i18n-uugamebooster-zh-cn
 rm -f /tmp/luci-indexcache*; rm -rf /tmp/luci-modulecache
 exit 0
 endef

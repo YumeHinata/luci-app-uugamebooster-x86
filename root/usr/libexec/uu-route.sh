@@ -9,7 +9,6 @@ MON_FILE="/tmp/uu_route.mon"
 MON_PID_FILE="/tmp/uu_route.mon.pid"
 GAME_SHA="/tmp/uu_route_game.sha"
 TAG="UU-ROUTE"
-OLD_TAGS="UU-FIX|UU-EXPRESS"
 GAME_SET="uu_route_game4"
 EXCLUDE="{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/16, 224.0.0.0/4, 255.255.255.255/32 }"
 CLASH_MARK=0x00000162
@@ -157,24 +156,20 @@ sync() {
 }
 
 uninstall_all() {
-    local h tag pat
-    pat="$TAG|$OLD_TAGS"
-    for tag in $( { nft -a list chain inet fw4 mangle_prerouting 2>/dev/null; nft -a list chain inet fw4 dstnat 2>/dev/null; } | grep -oE "($pat)-[0-9.]+" | sort -u); do
+    local h tag line tbl
+    for tag in $( { nft -a list chain inet fw4 mangle_prerouting 2>/dev/null; nft -a list chain inet fw4 dstnat 2>/dev/null; } | grep -oE "$TAG-[0-9.]+" | sort -u); do
         uninstall_one "${tag##*-}"
     done
-    for h in $(nft -a list chain inet fw4 mangle_prerouting 2>/dev/null | grep -E "$pat" | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
+    for h in $(nft -a list chain inet fw4 mangle_prerouting 2>/dev/null | grep -F "$TAG" | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
         nft delete rule inet fw4 mangle_prerouting handle "$h" 2>/dev/null
     done
-    for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | grep -E "$pat" | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
+    for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | grep -F "$TAG" | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
         nft delete rule inet fw4 dstnat handle "$h" 2>/dev/null
     done
-    local line tbl
     for tbl in mangle nat; do
-        for tag in "$TAG" UU-FIX UU-EXPRESS; do
-            iptables -t "$tbl" -S PREROUTING 2>/dev/null | grep -F -- "--comment \"$tag" | while IFS= read -r line; do
-                line=$(printf '%s' "$line" | sed 's/^-A /-D /')
-                eval iptables -t "$tbl" $line 2>/dev/null
-            done
+        iptables -t "$tbl" -S PREROUTING 2>/dev/null | grep -F -- "--comment \"$TAG" | while IFS= read -r line; do
+            line=$(printf '%s' "$line" | sed 's/^-A /-D /')
+            eval iptables -t "$tbl" $line 2>/dev/null
         done
     done
     nft delete set inet fw4 "$GAME_SET" 2>/dev/null || true

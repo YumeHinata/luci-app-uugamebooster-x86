@@ -12,7 +12,6 @@ PROG="/usr/share/uuplugin-x86/uuplugin"
 # Runtime state is private to the native implementation.
 UU_CONF="/usr/share/uuplugin-x86/uu.conf"
 UU_INFO="/var/tmp/uu-native/h3c_info"
-UU_DIR="/usr/share/uuplugin"
 GUARDIAN_BIN="/usr/bin/xuplugin-guardian"
 NATIVE_TUN="tun2163"
 NATIVE_TUN_IP="172.19.216.3"
@@ -63,26 +62,6 @@ EOF
 	:
 }
 
-cleanup_legacy_route() {
-	local legacy=0 lp
-	if [ -f /etc/uu_route.sh ]; then
-		legacy=1
-		sh /etc/uu_route.sh uninstall self >/dev/null 2>&1 || true
-	fi
-	if [ -x /etc/init.d/uu_route ]; then
-		legacy=1
-		/etc/init.d/uu_route stop >/dev/null 2>&1 || true
-	fi
-	if [ "$legacy" = "1" ]; then
-		if [ -f /tmp/uu_route.pid ]; then
-			lp="$(cat /tmp/uu_route.pid 2>/dev/null)"
-			[ -n "$lp" ] && kill "$lp" 2>/dev/null || true
-		fi
-		rm -f /etc/rc.d/S98uu_route /etc/rc.d/K10uu_route /etc/init.d/uu_route /etc/uu_route.sh
-		rm -f /tmp/uu_route.pid /tmp/uu_route.mon /tmp/uu_route.mon.pid
-	fi
-}
-
 ensure_uu_firewall() {
 	local changed=0 devs
 	if ! uci -q get firewall.uu_zone >/dev/null 2>&1; then
@@ -118,7 +97,6 @@ ensure_uu_firewall() {
 }
 
 start_service() {
-	cleanup_legacy_route
 	config_load "$CONF"
 
 	local enabled model addfw openclash_rule
@@ -194,11 +172,7 @@ IDEOF
 		return 1
 	fi
 	if [ ! -e "$UU_CONF" ]; then
-		if [ -f "$UU_DIR/uu.conf" ]; then
-			cp "$UU_DIR/uu.conf" "$UU_CONF"
-		else
-			echo "log_level=info" > "$UU_CONF"
-		fi
+		echo "log_level=info" > "$UU_CONF"
 	fi
 
 	# Setup runtime environment
@@ -279,7 +253,6 @@ ENTRYEOF
 }
 
 stop_service() {
-	cleanup_legacy_route
 	# SIGTERM first: the binary's handler runs the full native cleanup
 	# (data plane, nft tables, policy rules) before exiting.  rc.common's
 	# stop() then calls procd_kill, which removes the control file and
@@ -299,9 +272,7 @@ stop_service() {
 		fi
 		rm -f "$NATIVE_PIDFILE"
 	fi
-	pkill -f '^/usr/bin/uuplugin /var/tmp/uu-native/uu.conf$' 2>/dev/null || true
 	pkill -f '^/usr/share/uuplugin-x86/uuplugin ' 2>/dev/null || true
-	pkill -f '^/opt/uu-official/uuplugin ' 2>/dev/null || true
 	rm -f /var/run/uuplugin.pid
 	[ -x /usr/libexec/uu-route.sh ] && /usr/libexec/uu-route.sh cleanup >/dev/null 2>&1 || true
 	rm -f /tmp/uu_route.pid /tmp/uu_route.mon.pid

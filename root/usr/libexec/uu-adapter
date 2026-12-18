@@ -109,11 +109,6 @@ cmd_status() {
     else
         if [ -z "$sha" ]; then patch_state="missing"; patch_msg="官方原版 uuplugin.orig 不存在"
         elif [ "$runtime_exists" != "1" ]; then patch_state="missing"; patch_msg="身份运行副本 uuplugin.identity 不存在，请重新生成身份补丁"
-        elif [ -z "$meta_off" ] && [ -z "$meta_run" ]; then
-            if [ -z "$pid" ]; then patch_state="stopped"; patch_msg="身份补丁已就绪但服务未运行"
-            elif [ "$(basename "$exe")" != "$expected_name" ]; then patch_state="not_running"; patch_msg="服务当前未运行在身份补丁副本上（运行于 $(basename "$exe")）"
-            else patch_ok=1; patch_state="legacy_ok"; patch_msg="身份补丁运行中（旧版兼容副本，无自动元数据；更新官方版本时会自动生成新补丁）"
-            fi
         elif [ -z "$meta_off" ] || [ -z "$meta_run" ]; then patch_state="meta_missing"; patch_msg="缺少自动补丁元数据 uu-identity.meta，请重新生成身份补丁"
         elif [ "$meta_off" != "$sha" ]; then patch_state="stale"; patch_msg="当前官方原版与身份补丁元数据不匹配，需要重新生成补丁"
         elif [ -z "$runtime_sha" ] || [ "$runtime_sha" != "$meta_run" ]; then patch_state="mismatch"; patch_msg="身份运行副本哈希与补丁元数据不匹配，可能补丁已损坏"
