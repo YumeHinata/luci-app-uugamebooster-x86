@@ -22,8 +22,9 @@ XHR.poll(3, '<%=url([[admin]], [[services]], [[uuplugin]], [[status]])%>', null,
 <fieldset class="cbi-section">
 	<legend><%:官方版本与身份补丁%></legend>
 	<table class="table">
-		<tr><td><%:当前身份渠道%></td><td id="uu_adapter_profile">-</td></tr>
-		<tr><td><%:设备型号 (Device Model)%></td><td id="uu_adapter_model">-</td></tr>
+		<tr><td><%:身份渠道 (Type)%></td><td id="uu_adapter_profile">-</td></tr>
+		<tr><td><%:设备型号 (App 显示)%></td><td id="uu_adapter_model">-</td></tr>
+		<tr><td><%:Plugin Type (注册/升级)%></td><td id="uu_adapter_plugin_type">-</td></tr>
 		<tr><td><%:官方原版版本%></td><td id="uu_adapter_curver">-</td></tr>
 		<tr><td><%:官方原版 SHA-256%></td><td id="uu_adapter_sha" style="word-break:break-all;">-</td></tr>
 		<tr><td><%:身份运行副本%></td><td id="uu_adapter_runtime" style="word-break:break-all;">-</td></tr>
@@ -82,6 +83,7 @@ function uuRenderStatus(d) {
 	if (!d || !d.ok) return;
 	uuSetText('uu_adapter_profile', d.profile || '-');
 	uuSetText('uu_adapter_model', d.model || '-');
+	uuSetText('uu_adapter_plugin_type', d.plugin_type || '-');
 	uuSetText('uu_adapter_curver', d.current_version || '-');
 	uuSetText('uu_adapter_sha', d.official_sha || '-');
 	uuSetText('uu_adapter_runtime', (d.expected_runtime || '-') + (d.runtime_exists ? '  [存在]' : '  [缺失]'));

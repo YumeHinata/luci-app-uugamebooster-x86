@@ -87,9 +87,22 @@ restore_from_dir() {
     return 0
 }
 cmd_status() {
-    local profile model
+    local profile model plugin_type
     profile="$(get_u profile)"; [ -z "$profile" ] && profile="h3c"
     model="$(get_u model)"; [ -z "$model" ] && { [ "$profile" = "openwrt" ] && model="OpenWrt" || model="NX30Pro"; }
+    plugin_type="$(get_u plugin_type)"
+    if [ -z "$plugin_type" ]; then
+        if [ "$profile" = "openwrt" ]; then
+            plugin_type="openwrt-x86_64"
+        else
+            case "$profile" in
+                h3c) plugin_type="h3c-nx30pro" ;;
+                360) plugin_type="360-v6" ;;
+                jd) plugin_type="jd-hr06" ;;
+                *) plugin_type="$profile" ;;
+            esac
+        fi
+    fi
 
     local cur sha pid exe expected expected_name runtime_sha patch_ok=0 patch_state="unknown" patch_msg=""
     cur="$(get_cur_version)"
@@ -157,8 +170,8 @@ cmd_status() {
         oc_dev_json="$oc_dev_json$os\"$(jesc "$oip")\""
         os=","
     done
-    printf '{"ok":true,"running":%s,"pid":"%s","profile":"%s","model":"%s","current_version":"%s","official_sha":"%s","meta_official_sha":"%s","expected_runtime":"%s","runtime_exists":%s,"runtime_sha":"%s","expected_identity_sha":"%s","model_cache":"%s","running_exe":"%s","patch_ok":%s,"patch_state":"%s","patch_message":"%s","latest_version":"%s","update_available":%s,"update_md5":"%s","update_url":"%s","last_checked":"%s","backup_available":%s,"backup_dir":"%s","backup_version":"%s","backup_created":"%s","openclash_rule":%s,"openclash_running":%s,"openclash_env":"%s","openclash_clash_tun_ok":%s,"openclash_devices":[%s],"openclash_device_count":%s,"openclash_rule_count":%s,"openclash_log_tail":"%s"}\n' \
-        "$( [ -n "$pid" ] && echo true || echo false )" "$(jesc "$pid")" "$(jesc "$profile")" "$(jesc "$model")" "$(jesc "$cur")" "$(jesc "$sha")" "$(jesc "$meta_off")" "$(jesc "$expected")" "$runtime_exists" "$(jesc "$runtime_sha")" "$(jesc "$meta_run")" "$(jesc "$model_cache")" "$(jesc "$exe")" "$patch_ok" "$(jesc "$patch_state")" "$(jesc "$patch_msg")" "$(jesc "$latest")" "$uavail" "$(jesc "$umd5")" "$(jesc "$uurl")" "$(jesc "$checked")" "$bavail" "$(jesc "$bdir")" "$(jesc "$bver")" "$(jesc "$bcreated")" "$oc_cfg" "$oc_run" "$(jesc "$oc_env")" "$oc_tun" "$oc_dev_json" "$oc_dev_count" "$oc_rules" "$(jesc "$oc_log")"
+    printf '{"ok":true,"running":%s,"pid":"%s","profile":"%s","plugin_type":"%s","model":"%s","current_version":"%s","official_sha":"%s","meta_official_sha":"%s","expected_runtime":"%s","runtime_exists":%s,"runtime_sha":"%s","expected_identity_sha":"%s","model_cache":"%s","running_exe":"%s","patch_ok":%s,"patch_state":"%s","patch_message":"%s","latest_version":"%s","update_available":%s,"update_md5":"%s","update_url":"%s","last_checked":"%s","backup_available":%s,"backup_dir":"%s","backup_version":"%s","backup_created":"%s","openclash_rule":%s,"openclash_running":%s,"openclash_env":"%s","openclash_clash_tun_ok":%s,"openclash_devices":[%s],"openclash_device_count":%s,"openclash_rule_count":%s,"openclash_log_tail":"%s"}\n' \
+        "$( [ -n "$pid" ] && echo true || echo false )" "$(jesc "$pid")" "$(jesc "$profile")" "$(jesc "$plugin_type")" "$(jesc "$model")" "$(jesc "$cur")" "$(jesc "$sha")" "$(jesc "$meta_off")" "$(jesc "$expected")" "$runtime_exists" "$(jesc "$runtime_sha")" "$(jesc "$meta_run")" "$(jesc "$model_cache")" "$(jesc "$exe")" "$patch_ok" "$(jesc "$patch_state")" "$(jesc "$patch_msg")" "$(jesc "$latest")" "$uavail" "$(jesc "$umd5")" "$(jesc "$uurl")" "$(jesc "$checked")" "$bavail" "$(jesc "$bdir")" "$(jesc "$bver")" "$(jesc "$bcreated")" "$oc_cfg" "$oc_run" "$(jesc "$oc_env")" "$oc_tun" "$oc_dev_json" "$oc_dev_count" "$oc_rules" "$(jesc "$oc_log")"
 }
 cmd_check_update() {
     local cur
